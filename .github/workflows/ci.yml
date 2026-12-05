@@ -187,7 +187,6 @@ jobs:
     timeout-minutes: 20
     env:
       BASE_URL: ${{ github.event.inputs.base_url || 'https://ghost-protocol-v2-production.up.railway.app' }}
-      CRON_SECRET: ${{ secrets.CRON_SECRET }}
       ERROR_SIGNATURE_BASELINE: .github/error-signatures-baseline.json
     steps:
       - name: Checkout
@@ -211,6 +210,9 @@ jobs:
       # POST /api/health/audit?auto_fix=false&persist=false, which is
       # read-only (no self-heal writes, no history row).
       - name: Check CRON_SECRET secret
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
           if [ -z "$CRON_SECRET" ]; then
             echo "::warning::CRON_SECRET repository secret not configured — health-audit and error-signature gates are NOT VERIFIED (fails the job on push to main)"
@@ -222,9 +224,18 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Verify the live release on the settled deployment
+      - name: Verify post-deploy release evidence on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
-          EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+          EXPECTED_SHA: ${{ github.sha }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: python3 scripts/verify_deployed_release.py
+
+      - name: Run uncredentialed diagnostics (not release verification)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CRON_SECRET: ''
+          EXPECTED_SHA: ''
         run: python3 scripts/verify_deployed_release.py
 
   browser-offline-candidate:

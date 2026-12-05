@@ -12,6 +12,7 @@ ID = (SHA, "test-deployment")
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
     monkeypatch.setenv("EXPECTED_SHA", SHA)
     monkeypatch.delenv("BASE_URL", raising=False)
     monkeypatch.delenv("CRON_SECRET", raising=False)
@@ -84,7 +85,7 @@ def run_checks(monkeypatch, fail_check=None, fail_identity=None):
             return SHA, "replacement"
         return ID
 
-    def run(command, *, check):
+    def run(command, *, check, env):
         steps.append(command[-1])
         return types.SimpleNamespace(returncode=int(command[-1] == fail_check))
 
@@ -127,7 +128,7 @@ def test_manual_without_secret_remains_diagnostic(monkeypatch, capsys):
     status, steps = run_checks(monkeypatch)
     assert status == 0
     assert steps == [check[-1] for check in release.CHECKS]
-    assert "no exact push commit attestation" in capsys.readouterr().out
+    assert "no credentialed checks or exact push commit attestation" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("script", [verify_health_audit, check_error_signatures])
@@ -143,3 +144,56 @@ def test_protected_requests_never_follow_redirects(monkeypatch, script):
         script._fetch_json(release.PRODUCTION_ORIGIN + "/api/health/audit",
                            method="POST", headers={"X-Cron-Secret": "synthetic-only"})
     assert len(calls) == 1 and calls[0]["allow_redirects"] is False
+
+
+@pytest.mark.parametrize("base", [release.PRODUCTION_ORIGIN, "https://example.test"])
+def test_manual_with_secret_refused_even_with_valid_sha_and_main(monkeypatch, capsys, base):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("BASE_URL", base)
+    monkeypatch.setenv("CRON_SECRET", "synthetic-only")
+    assert release.main() == 1
+    assert "manual release proof is not enabled" in capsys.readouterr().out
+
+
+def test_wrong_ref_push_refused_even_with_valid_sha(monkeypatch):
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/other")
+    monkeypatch.setenv("CRON_SECRET", "synthetic-only")
+    assert release.main() == 1
+
+
+def test_main_push_only_passes_credential_to_protected_checks(monkeypatch):
+    monkeypatch.setenv("CRON_SECRET", "synthetic-only")
+    monkeypatch.setattr(release, "_wait", lambda *_: ID)
+    monkeypatch.setattr(release, "_identity", lambda *_: ID)
+    secrets = []
+
+    def run(command, *, check, env):
+        secrets.append(env.get("CRON_SECRET"))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(release.subprocess, "run", run)
+    assert release.main() == 0
+    assert secrets == [None, None, "synthetic-only", "synthetic-only"]
+
+
+@pytest.mark.parametrize("script", [verify_health_audit, check_error_signatures])
+@pytest.mark.parametrize("response_type", ["http", "error", "finding"])
+def test_protected_failure_does_not_print_response_content(monkeypatch, capsys, script, response_type):
+    marker = "synthetic-private-content"
+    monkeypatch.setenv("CRON_SECRET", "synthetic-only")
+
+    def fetch(url, **_kw):
+        if url.endswith("/api/diagnostics"):
+            return {}
+        if response_type == "http":
+            raise requests.HTTPError(response=types.SimpleNamespace(status_code=403, text=marker))
+        if response_type == "error":
+            return {"ok": False, "error": marker}
+        return {"ok": True, "audit": {"status": marker, "unresolved_count": marker,
+            "findings": [{"status": "FAIL", "impact": "critical", "location": marker, "evidence": marker}]}}
+
+    monkeypatch.setattr(script, "_fetch_json", fetch)
+    assert script.main() == 1
+    output = capsys.readouterr().out
+    assert "FAIL:" in output
+    assert marker not in output

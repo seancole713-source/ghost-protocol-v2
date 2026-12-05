@@ -19,7 +19,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -158,9 +158,8 @@ def main() -> int:
         diag = _diagnostics_errors(base_url)
         audit = _audit_failures(base_url, cron_secret)
     except requests.HTTPError as exc:
-        body = (exc.response.text or "").strip()
-        preview = body[:300] if body else "<empty>"
-        print(f"FAIL: endpoint returned HTTP {exc.response.status_code} body={preview}")
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        print(f"FAIL: endpoint returned HTTP {status}")
         return 1
     except Exception as exc:  # pragma: no cover - defensive live gate
         print(f"FAIL: unable to collect error signatures: {type(exc).__name__}")
@@ -172,16 +171,10 @@ def main() -> int:
     covered = audit is not None
     skipped = [name for name, src in (("diagnostics", diag), ("health-audit", audit)) if src is None]
 
-    unknown: List[Tuple[str, str, str]] = []
-    for sig in signatures:
-        if not _is_known(sig, baseline):
-            unknown.append((sig["source"], sig["check"], sig["detail"]))
-
-    if unknown:
-        _print_annotation("error", f"Detected {len(unknown)} new error signatures")
+    unknown_count = sum(not _is_known(sig, baseline) for sig in signatures)
+    if unknown_count:
+        _print_annotation("error", f"Detected {unknown_count} new error signatures")
         print("FAIL: new error signatures detected")
-        for source, check, detail in unknown:
-            print(f"- [{source}] {check}: {detail}")
         return 1
 
     if not covered:

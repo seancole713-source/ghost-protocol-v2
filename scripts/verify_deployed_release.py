@@ -57,11 +57,18 @@ def _wait(base: str, expected: str, timeout: float = 900) -> tuple[str, str]:
 def main() -> int:
     base = os.getenv("BASE_URL", PRODUCTION_ORIGIN).rstrip("/")
     expected = os.getenv("EXPECTED_SHA", "")
-    push = os.getenv("GITHUB_EVENT_NAME") == "push"
+    event = os.getenv("GITHUB_EVENT_NAME")
+    push = event == "push"
+    if push and os.getenv("GITHUB_REF") != "refs/heads/main":
+        print("FAIL: protected release verification is limited to a main push", flush=True)
+        return 1
+    if not push and (event != "workflow_dispatch" or os.getenv("CRON_SECRET", "").strip()):
+        print("FAIL: manual release proof is not enabled; use uncredentialed diagnostics only", flush=True)
+        return 1
     if push and not re.fullmatch(r"[0-9a-f]{40}", expected):
         print("FAIL: a full expected commit is required on a push", flush=True)
         return 1
-    if (push or os.getenv("CRON_SECRET", "").strip()) and base != PRODUCTION_ORIGIN:
+    if push and base != PRODUCTION_ORIGIN:
         print("FAIL: release identity or protected checks require the production HTTPS origin", flush=True)
         return 1
 
@@ -69,10 +76,15 @@ def main() -> int:
         settled = _wait(base, expected) if push else None
         if settled:
             print("Observed the same expected commit and deployment three times", flush=True)
-        for check in CHECKS:
+        for index, check in enumerate(CHECKS):
             if settled and _identity(base, expected) != settled:
                 raise RuntimeError("Deployment changed before verification")
-            result = subprocess.run(check, check=False)
+            child_env = os.environ.copy()
+            if index < 2 or not push:
+                child_env.pop("CRON_SECRET", None)
+            if not push:
+                child_env.pop("EXPECTED_SHA", None)
+            result = subprocess.run(check, check=False, env=child_env)
             if result.returncode:
                 print(f"FAIL: {check[-1]} did not pass", flush=True)
                 return 1
@@ -85,9 +97,9 @@ def main() -> int:
         return 1
 
     if settled:
-        print("PASS: observed the same deployment before and after every check", flush=True)
+        print("PASS: observed the same deployment at every before/after sample (not per-request attestation)", flush=True)
     else:
-        print("Manual run: no exact push commit attestation", flush=True)
+        print("Manual diagnostics: no credentialed checks or exact push commit attestation", flush=True)
     return 0
 
 
