@@ -26,7 +26,12 @@ AUDIT_QUERY = "auto_fix=false&persist=false"
 
 
 def _fetch_json(url: str, *, method: str = "GET", headers: Dict[str, str] | None = None) -> Dict[str, Any]:
-    resp = requests.request(method=method, url=url, headers=headers or {}, timeout=30)
+    resp = requests.request(
+        method=method, url=url, headers=headers or {}, timeout=30,
+        allow_redirects=False,
+    )
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError("Unexpected redirect from release evidence endpoint")
     resp.raise_for_status()
     return json.loads(resp.text)
 
@@ -83,21 +88,23 @@ def main() -> int:
     try:
         payload = _fetch_json(url, method="POST", headers=headers)
     except requests.HTTPError as exc:
-        body = (exc.response.text or "").strip()
-        preview = body[:300] if body else "<empty>"
-        print(f"FAIL: /api/health/audit returned HTTP {exc.response.status_code} body={preview}")
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        print(f"FAIL: /api/health/audit returned HTTP {status}")
         return 1
     except Exception as exc:  # pragma: no cover - defensive live gate
         print(f"FAIL: unable to run /api/health/audit: {type(exc).__name__}")
         return 1
 
     if payload.get("ok") is not True:
-        print(f"FAIL: /api/health/audit returned error payload: {payload}")
+        print("FAIL: /api/health/audit reported an error")
         return 1
 
     audit = payload.get("audit")
     if not isinstance(audit, dict):
         print("FAIL: /api/health/audit returned no audit report")
+        return 1
+    if audit.get("mode") != "passive_read_only":
+        print("FAIL: health audit did not attest passive read-only mode")
         return 1
     findings = audit.get("findings")
     if not isinstance(findings, list) or not findings:
@@ -107,16 +114,10 @@ def main() -> int:
         return 1
     critical = _critical_unresolved(findings)
 
-    print(f"audit_status={audit.get('status')}")
-    print(f"unresolved_count={audit.get('unresolved_count')}")
     print(f"critical_unresolved={len(critical)}")
 
     if critical:
         print("FAIL: critical unresolved health-audit findings present")
-        for item in critical:
-            loc = item.get("location", "unknown")
-            ev = item.get("evidence", "")
-            print(f"- {loc}: {ev}")
         return 1
 
     print("PASS: health audit has zero critical unresolved findings")

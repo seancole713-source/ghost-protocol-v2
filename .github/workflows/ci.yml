@@ -6,11 +6,6 @@ on:
       - main
   pull_request:
   workflow_dispatch:
-    inputs:
-      base_url:
-        description: "Target app base URL for live gates"
-        required: false
-        default: "https://ghost-protocol-v2-production.up.railway.app"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -87,92 +82,30 @@ jobs:
         run: make test-integration
 
   playwright-smoke:
+    # Selected mocked UI and portfolio scenarios, not live browser/API parity.
+    # Production is verified separately with passive HTTP probes.
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      BASE_URL: ${{ github.event.inputs.base_url || 'https://ghost-protocol-v2-production.up.railway.app' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
-
-      # Every push to main triggers Railway asynchronously. A generic health
-      # check can pass against the old container before the target deploy even
-      # starts, so require the exact commit three times in a row. This also lets
-      # the edge finish routing away from the draining instance before browsers
-      # begin. Manual runs target an operator-selected URL and use health only.
-      - name: Wait for deploy to settle
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          echo "Waiting for the target deployment to be stable..."
-          ok=0
-          deadline=$((SECONDS + 900))
-          i=0
-          while [ "$SECONDS" -lt "$deadline" ]; do
-            i=$((i + 1))
-            if [ "$EVENT_NAME" = "push" ]; then
-              deployed_sha=$(
-                curl -fsS --max-time 10 "$BASE_URL/api/_version" 2>/dev/null |
-                  python3 -c 'import json,sys; print(json.load(sys.stdin).get("git_sha", ""))' 2>/dev/null || true
-              )
-              ready=false
-              if [ "$deployed_sha" = "$EXPECTED_SHA" ]; then
-                ready=true
-              fi
-              detail="sha=${deployed_sha:-unavailable} expected=$EXPECTED_SHA"
-            else
-              code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$BASE_URL/health" || echo 000)
-              ready=false
-              if [ "$code" = "200" ]; then
-                ready=true
-              fi
-              detail="health_http=$code"
-            fi
-            if [ "$ready" = "true" ]; then
-              ok=$((ok+1))
-              if [ "$ok" -ge 3 ]; then
-                echo "Target deployment stable x3 — proceeding"
-                exit 0
-              fi
-            else
-              echo "attempt $i: $detail — resetting streak"
-              ok=0
-            fi
-            sleep 5
-          done
-          echo "::error::Target deployment did not stabilize within 15 min"
-          exit 1
-
-      - name: Run Playwright smoke suite
-        run: npm run test:e2e
-
-      - name: Upload Playwright report
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Verify candidate UI with network physically unavailable
+        run: bash scripts/test_release_browser_offline.sh
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
-          path: playwright-report/
-          if-no-files-found: ignore
-
-      - name: Upload Playwright test artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-test-results
+          name: passive-release-browser-results
           path: test-results/
           if-no-files-found: ignore
 
@@ -186,8 +119,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      BASE_URL: ${{ github.event.inputs.base_url || 'https://ghost-protocol-v2-production.up.railway.app' }}
-      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      BASE_URL: https://ghost-protocol-v2-production.up.railway.app
       ERROR_SIGNATURE_BASELINE: .github/error-signatures-baseline.json
     steps:
       - name: Checkout
@@ -211,6 +143,9 @@ jobs:
       # POST /api/health/audit?auto_fix=false&persist=false, which is
       # read-only (no self-heal writes, no history row).
       - name: Check CRON_SECRET secret
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
           if [ -z "$CRON_SECRET" ]; then
             echo "::warning::CRON_SECRET repository secret not configured — health-audit and error-signature gates are NOT VERIFIED (fails the job on push to main)"
@@ -222,31 +157,31 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Run deploy go/no-go
-        run: bash scripts/go-no-go.sh
-
-      - name: Verify prediction evidence APIs
+      - name: Verify post-deploy release evidence on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
-          EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
-        run: python3 scripts/verify_prediction_pipeline.py
+          EXPECTED_SHA: ${{ github.sha }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: python3 scripts/verify_deployed_release.py
 
-      - name: Require zero critical health-audit findings
-        run: python3 scripts/verify_health_audit.py
-
-      - name: Alert on new ERROR signatures
-        run: python3 scripts/check_error_signatures.py
+      - name: Run uncredentialed diagnostics (not release verification)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CRON_SECRET: ''
+          EXPECTED_SHA: ''
+        run: python3 scripts/verify_deployed_release.py
 
   browser-offline-candidate:
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          # Evidence for the exact reviewed candidate, not this workflow commit.
-          ref: 6014ebd7e36f42143fd5b09215466870f2c53fca
+          # For pull_request, github.sha is GitHub's exact proposed merge commit.
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -254,11 +189,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: Prove desktop and mobile layout with every request blocked
-        run: >-
-          npx playwright test e2e/cockpit.layout.spec.ts
-          --project=desktop-chromium --project=mobile-chromium
-          --workers=1 --reporter=line
+      - name: Verify the proposed merge cockpit layout in the release sandbox
+        run: bash scripts/test_release_browser_offline.sh layout
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -271,12 +203,12 @@ jobs:
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -284,8 +216,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: Verify actual-candidate portfolio network guard without an app
-        run: >-
-          npx playwright test e2e/portfolio-readonly.spec.ts
-          --project=desktop-chromium --project=mobile-chromium
-          --workers=1 --reporter=line
+      - name: Verify the proposed merge portfolio network guard in the release sandbox
+        run: bash scripts/test_release_browser_offline.sh portfolio

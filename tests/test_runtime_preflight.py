@@ -83,6 +83,8 @@ def test_critical_native_dependencies_never_build_from_source():
 
 def test_release_wait_keeps_exact_sha_and_three_successes():
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-    assert '[ "$deployed_sha" = "$EXPECTED_SHA" ]' in workflow
-    assert '[ "$ok" -ge 3 ]' in workflow
-    assert 'deadline=$((SECONDS + 900))' in workflow
+    verifier = (ROOT / 'scripts/verify_deployed_release.py').read_text()
+    assert 'EXPECTED_SHA: ${{ github.sha }}' in workflow
+    assert 'version.get("git_sha") != expected' in verifier
+    assert 'streak == 3' in verifier
+    assert 'timeout: float = 900' in verifier
