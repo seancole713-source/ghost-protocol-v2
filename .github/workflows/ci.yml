@@ -82,7 +82,8 @@ jobs:
         run: make test-integration
 
   playwright-smoke:
-    # Local candidate UI only. Production is verified separately by passive HTTP probes.
+    # Selected mocked UI and portfolio scenarios, not live browser/API parity.
+    # Production is verified separately with passive HTTP probes.
     if: github.event_name != 'pull_request'
     permissions:
       contents: read
@@ -91,6 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -178,8 +180,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Evidence for the exact reviewed candidate, not this workflow commit.
-          ref: 6014ebd7e36f42143fd5b09215466870f2c53fca
+          # For pull_request, github.sha is GitHub's exact proposed merge commit.
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -187,11 +189,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: Prove desktop and mobile layout with every request blocked
-        run: >-
-          npx playwright test e2e/cockpit.layout.spec.ts
-          --project=desktop-chromium --project=mobile-chromium
-          --workers=1 --reporter=line
+      - name: Verify the proposed merge cockpit layout in the release sandbox
+        run: bash scripts/test_release_browser_offline.sh layout
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -209,7 +208,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -217,8 +216,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: Verify actual-candidate portfolio network guard without an app
-        run: >-
-          npx playwright test e2e/portfolio-readonly.spec.ts
-          --project=desktop-chromium --project=mobile-chromium
-          --workers=1 --reporter=line
+      - name: Verify the proposed merge portfolio network guard in the release sandbox
+        run: bash scripts/test_release_browser_offline.sh portfolio

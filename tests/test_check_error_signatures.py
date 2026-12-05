@@ -163,3 +163,17 @@ def test_main_without_cron_secret_on_push_to_main_fails(monkeypatch, capsys, bas
     assert out.strip().splitlines()[-1].startswith("FAIL:")
     assert "PASS" not in out
     assert "NOT VERIFIED" in summary.read_text()
+
+
+def test_public_diagnostics_success_is_a_security_failure(monkeypatch, capsys, baseline):
+    monkeypatch.setenv("CRON_SECRET", "fake")
+    calls = []
+
+    def fetch(url, *, method="GET", headers=None):
+        calls.append((method, url, headers))
+        return {"details": {"errors": [{"check": "operator-only", "detail": "private fixture"}]}}
+
+    monkeypatch.setattr(sig, "_fetch_json", fetch)
+    assert sig.main() == 1
+    assert calls == [("GET", "https://example.test/api/diagnostics", None)]
+    assert "private fixture" not in capsys.readouterr().out

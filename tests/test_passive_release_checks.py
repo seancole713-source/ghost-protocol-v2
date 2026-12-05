@@ -1,4 +1,7 @@
 """Production verification route containment and isolated browser wiring."""
+import os
+import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -135,3 +138,75 @@ def test_credentialed_signals_reject_unattested_audit(monkeypatch, mode):
     assert verify_health_audit.main() == 1
     with pytest.raises(RuntimeError, match="passive read-only"):
         check_error_signatures._audit_failures(ORIGIN, "fake-for-fixture")
+
+
+def test_pr_and_main_use_same_wrapper_on_exact_merge_and_main_sha():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    for job, event, scenario in (
+        ("playwright-smoke", "!= 'pull_request'", ""),
+        ("browser-offline-candidate", "== 'pull_request'", " layout"),
+        ("browser-readonly-safety", "== 'pull_request'", " portfolio"),
+    ):
+        after_job = workflow.split(f"  {job}:\n", 1)[1]
+        job_text = re.split(r"\n  [\w-]+:", after_job, maxsplit=1)[0]
+        assert f"github.event_name {event}" in job_text
+        assert "ref: ${{ github.sha }}" in job_text
+        assert "runs-on: ubuntu-24.04" in job_text
+        assert 'node-version: "20"' in job_text
+        assert f"run: bash scripts/test_release_browser_offline.sh{scenario}\n" in job_text + "\n"
+        assert "npx playwright test" not in job_text
+        assert "continue-on-error" not in job_text
+
+
+@pytest.fixture
+def isolated_runner(tmp_path):
+    # Fake the platform, Node, and sudo for wrapper control-flow coverage on macOS.
+    # The tested wrapper executes for real and has no permission to launch a networked process.
+    for name, content in {
+        "uname": "echo Linux",
+        "node": "exit 88",
+        "sudo": 'printf "%s\n" "$@"; exit "${STUB_NAMESPACE_STATUS:-0}"',
+    }.items():
+        binary = tmp_path / name
+        binary.write_text("#!/bin/sh\n" + content + "\n")
+        binary.chmod(0o755)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+    def run(*args, expected=head, sandbox_status=0):
+        env = {"PATH": f"{tmp_path}{os.pathsep}/usr/bin:/bin", "HOME": str(tmp_path),
+               "STUB_NAMESPACE_STATUS": str(sandbox_status)}
+        if expected is not None:
+            env["GITHUB_SHA"] = expected
+        return subprocess.run(
+            ["/bin/bash", str(ROOT / "scripts/test_release_browser_offline.sh"), *args],
+            env=env, cwd=ROOT, capture_output=True, text=True,
+        )
+
+    return run
+
+
+@pytest.mark.parametrize("scenario,layout,portfolio", [
+    ("all", True, True), ("layout", True, False), ("portfolio", False, True),
+])
+def test_wrapper_requires_network_namespace_for_every_browser_mode(isolated_runner, scenario, layout, portfolio):
+    run = isolated_runner(scenario)
+    assert run.returncode == 0, run.stderr
+    args = run.stdout.splitlines()
+    assert args[:3] == ["--non-interactive", "unshare", "--net"]
+    assert "BASE_URL=https://release.invalid" in args
+    assert ("e2e/cockpit.layout.spec.ts" in args) is layout
+    assert ("e2e/portfolio-readonly.spec.ts" in args) is portfolio
+
+
+@pytest.mark.parametrize("sha", [None, "deadbeef", "a" * 40])
+def test_wrapper_stops_before_launch_if_checkout_does_not_match_event(isolated_runner, sha):
+    run = isolated_runner("all", expected=sha)
+    assert run.returncode == 1 and not run.stdout
+    assert "exact GitHub commit" in run.stderr
+
+
+def test_wrapper_sandbox_failure_does_not_fall_back_to_unsandboxed_node(isolated_runner):
+    # If the namespace launch fails, the raw Node command (stub exit 88) is never attempted.
+    run = isolated_runner("layout", sandbox_status=37)
+    assert run.returncode == 37
+    assert isolated_runner("e2e/api-surface.spec.ts").returncode == 1

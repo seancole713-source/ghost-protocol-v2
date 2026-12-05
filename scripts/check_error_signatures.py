@@ -63,7 +63,7 @@ def _is_known(sig: Dict[str, str], baseline: List[Dict[str, str]]) -> bool:
 def _diagnostics_errors(base_url: str) -> Optional[List[Dict[str, str]]]:
     """Diagnostics error signatures, or None when the source is not collectible."""
     try:
-        payload = _fetch_json(f"{base_url}/api/diagnostics")
+        _fetch_json(f"{base_url}/api/diagnostics")
     except requests.HTTPError as exc:
         # /api/diagnostics intentionally returns 404 without the admin cookie so
         # public CI/live gates do not leak internals. Treat auth-gated absence as
@@ -72,14 +72,9 @@ def _diagnostics_errors(base_url: str) -> Optional[List[Dict[str, str]]]:
             print("WARN: /api/diagnostics gated; diagnostics error signatures not collected")
             return None
         raise
-    details = payload.get("details", {})
-    errors = details.get("errors", []) if isinstance(details, dict) else []
-    out: List[Dict[str, str]] = []
-    for item in errors:
-        check = str(item.get("check", "unknown"))
-        detail = _normalize(str(item.get("detail", "")))
-        out.append({"source": "diagnostics", "check": check, "detail": detail})
-    return out
+    # The unauthenticated endpoint must not expose diagnostics payloads;
+    # only the credentialed, passive audit is a valid source of their signals.
+    raise RuntimeError("Unauthenticated diagnostics unexpectedly accessible")
 
 
 def _audit_failures(base_url: str, cron_secret: str) -> Optional[List[Dict[str, str]]]:
