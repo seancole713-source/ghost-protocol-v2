@@ -1,51 +1,28 @@
 name: E2E Smoke
 
-on:
-  workflow_dispatch:
-    inputs:
-      base_url:
-        description: "Target app base URL (e.g. https://ghost-protocol-v2-production.up.railway.app)"
-        required: false
-        default: "https://ghost-protocol-v2-production.up.railway.app"
+on: workflow_dispatch
 
 jobs:
   playwright-smoke:
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      BASE_URL: ${{ github.event.inputs.base_url || 'https://ghost-protocol-v2-production.up.railway.app' }}
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
-
-      - name: Run Playwright smoke suite
-        run: npm run test:e2e
-
-      - name: Upload Playwright report
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Verify checked-out UI with network physically unavailable
+        run: bash scripts/test_release_browser_offline.sh
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
-          path: playwright-report/
-          if-no-files-found: ignore
-
-      - name: Upload Playwright test artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-test-results
+          name: offline-e2e-results
           path: test-results/
           if-no-files-found: ignore

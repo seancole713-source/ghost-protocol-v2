@@ -68,7 +68,7 @@ def main() -> int:
     if push and not re.fullmatch(r"[0-9a-f]{40}", expected):
         print("FAIL: a full expected commit is required on a push", flush=True)
         return 1
-    if push and base != PRODUCTION_ORIGIN:
+    if base != PRODUCTION_ORIGIN:
         print("FAIL: release identity or protected checks require the production HTTPS origin", flush=True)
         return 1
 

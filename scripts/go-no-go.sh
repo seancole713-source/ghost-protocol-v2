@@ -15,6 +15,12 @@ import time
 import requests
 
 base_url = sys.argv[1].rstrip("/")
+if base_url != "https://ghost-protocol-v2-production.up.railway.app":
+    raise SystemExit("FAIL: passive deployment checks require the canonical HTTPS origin")
+
+# Each server-side handler was inspected; a GET alone is not proof of safety.
+# No live browser follows any asset, script or redirect in the HTML shell.
+PASSIVE_PATHS = {"/health", "/api/health", "/api/diagnostics", "/cockpit"}
 
 
 def pass_check(name: str) -> None:
@@ -33,11 +39,13 @@ TIMEOUT_S = float(os.getenv("GO_NO_GO_TIMEOUT_S", "30"))
 def fetch(path: str) -> requests.Response:
     """GET with bounded retries (U46): a single slow response or a transient
     5xx during a deploy is not a NO-GO; a persistent one still is."""
+    if path not in PASSIVE_PATHS:
+        fail_check("passive allowlist", "unexpected endpoint")
     url = f"{base_url}{path}"
     last = ""
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            resp = requests.get(url, timeout=TIMEOUT_S)
+            resp = requests.get(url, timeout=TIMEOUT_S, allow_redirects=False)
             if resp.status_code < 500:
                 return resp
             last = f"HTTP {resp.status_code}"
@@ -66,9 +74,9 @@ if not required.issubset(h1):
     fail_check("/health", f"missing keys {required - set(h1)}")
 if not required.issubset(h2):
     fail_check("/api/health", f"missing keys {required - set(h2)}")
-if h1.get("status") not in ("healthy", "degraded", "critical"):
+if h1.get("status") not in ("healthy", "degraded"):
     fail_check("/health", f"invalid status {h1.get('status')}")
-if h2.get("status") not in ("healthy", "degraded", "critical"):
+if h2.get("status") not in ("healthy", "degraded"):
     fail_check("/api/health", f"invalid status {h2.get('status')}")
 internal_keys = {"db", "issues", "warnings", "price_feeds", "tasks"}
 leaked = internal_keys & (set(h1) | set(h2))
@@ -76,43 +84,15 @@ if leaked:
     fail_check("/health", f"internal keys leaked into public payload: {sorted(leaked)}")
 pass_check("/health and /api/health (slim public contract)")
 
-stats = get_json("/api/stats")
-ctx = get_json("/api/cockpit/context")
-if stats.get("ok") is not True:
-    fail_check("/api/stats", "ok=false")
-if ctx.get("ok") is not True:
-    fail_check("/api/cockpit/context", "ok=false")
-cs = ctx.get("stats", {})
-if cs.get("wins") != stats.get("wins"):
-    fail_check("stats consistency", f"wins mismatch {cs.get('wins')} != {stats.get('wins')}")
-if cs.get("losses") != stats.get("losses"):
-    fail_check("stats consistency", f"losses mismatch {cs.get('losses')} != {stats.get('losses')}")
-if cs.get("post_v32") != stats.get("post_v32"):
-    fail_check("stats consistency", "post_v32 mismatch")
-pass_check("/api/stats vs /api/cockpit/context")
-
+# Do not call /api/stats or /api/coverage here: their ordinary handlers may
+# provision state. The protected passive audit uses read-only stats/context
+# evidence and compares cockpit activity and outcome contract against the DB.
 # /api/diagnostics is admin-gated and returns 404 unauthenticated (by design —
 # it leaks scheduler/model internals). The gate here asserts it stays hidden.
 resp = fetch("/api/diagnostics")
 if resp.status_code != 404:
     fail_check("/api/diagnostics", f"expected 404 unauthenticated, got HTTP {resp.status_code}")
 pass_check("/api/diagnostics (hidden without admin session)")
-
-cov = get_json("/api/coverage")
-if cov.get("ok") is not True:
-    fail_check("/api/coverage", "ok=false")
-ms = cov.get("model_status", {})
-if "trained" not in ms:
-    fail_check("/api/coverage", "model_status missing trained")
-if ms.get("trained"):
-    # Phase-2 directional models: symbols map to {"UP": summary, "DOWN": summary};
-    # legacy models were a flat summary. Validate wf_acc_min per lane either way.
-    for name, meta in ms.get("symbols", {}).items():
-        lanes = meta if isinstance(meta, dict) and ("UP" in meta or "DOWN" in meta) else {"UP": meta}
-        for direction, lane in lanes.items():
-            if not isinstance(lane, dict) or "wf_acc_min" not in lane:
-                fail_check("/api/coverage", f"{name}/{direction} missing wf_acc_min")
-pass_check("/api/coverage")
 
 cockpit = fetch("/cockpit")
 if cockpit.status_code != 200:

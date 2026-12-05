@@ -92,6 +92,9 @@ def _audit_failures(base_url: str, cron_secret: str) -> Optional[List[Dict[str, 
     if payload.get("ok") is not True:
         return [{"source": "audit", "check": "audit.endpoint", "detail": _normalize(str(payload))}]
     audit = payload.get("audit", {})
+    if not isinstance(audit, dict) or audit.get("mode") != "passive_read_only":
+        # Non-baselineable: an unknown execution mode is not an error signature.
+        raise RuntimeError("Audit did not attest passive read-only mode")
     findings = audit.get("findings", []) if isinstance(audit, dict) else []
     if not isinstance(findings, list) or not findings:
         # A real audit always lists its PASS records; empty means nothing ran.

@@ -103,6 +103,9 @@ def main() -> int:
     if not isinstance(audit, dict):
         print("FAIL: /api/health/audit returned no audit report")
         return 1
+    if audit.get("mode") != "passive_read_only":
+        print("FAIL: health audit did not attest passive read-only mode")
+        return 1
     findings = audit.get("findings")
     if not isinstance(findings, list) or not findings:
         # A real audit always reports its PASS records too; an empty list means

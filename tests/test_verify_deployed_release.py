@@ -124,7 +124,6 @@ def test_manual_untrusted_base_cannot_receive_secret(monkeypatch):
 
 def test_manual_without_secret_remains_diagnostic(monkeypatch, capsys):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
-    monkeypatch.setenv("BASE_URL", "https://example.test")
     status, steps = run_checks(monkeypatch)
     assert status == 0
     assert steps == [check[-1] for check in release.CHECKS]
@@ -189,7 +188,7 @@ def test_protected_failure_does_not_print_response_content(monkeypatch, capsys, 
             raise requests.HTTPError(response=types.SimpleNamespace(status_code=403, text=marker))
         if response_type == "error":
             return {"ok": False, "error": marker}
-        return {"ok": True, "audit": {"status": marker, "unresolved_count": marker,
+        return {"ok": True, "audit": {"mode": "passive_read_only", "status": marker, "unresolved_count": marker,
             "findings": [{"status": "FAIL", "impact": "critical", "location": marker, "evidence": marker}]}}
 
     monkeypatch.setattr(script, "_fetch_json", fetch)

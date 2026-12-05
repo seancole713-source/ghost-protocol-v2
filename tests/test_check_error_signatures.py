@@ -88,7 +88,7 @@ def test_main_without_cron_secret_is_skipped_not_pass(monkeypatch, capsys, basel
 
 def test_main_uses_read_only_audit_and_passes_when_clean(monkeypatch, capsys, baseline):
     monkeypatch.setenv("CRON_SECRET", "s")
-    payload = {"ok": True, "audit": {"findings": [
+    payload = {"ok": True, "audit": {"mode": "passive_read_only", "findings": [
         {"status": "PASS", "location": "route:/health", "evidence": "ok"},
     ]}}
     calls = _route(monkeypatch, audit_payload=payload)
@@ -105,7 +105,7 @@ def test_main_uses_read_only_audit_and_passes_when_clean(monkeypatch, capsys, ba
 
 def test_main_fails_on_new_signature(monkeypatch, capsys, baseline):
     monkeypatch.setenv("CRON_SECRET", "s")
-    payload = {"ok": True, "audit": {"findings": [
+    payload = {"ok": True, "audit": {"mode": "passive_read_only", "findings": [
         {"status": "FAIL", "location": "runtime:x", "evidence": "boom 42", "impact": "critical"},
     ]}}
     _route(monkeypatch, audit_payload=payload)
@@ -115,7 +115,7 @@ def test_main_fails_on_new_signature(monkeypatch, capsys, baseline):
 
 def test_main_fails_closed_on_empty_audit(monkeypatch, capsys, baseline):
     monkeypatch.setenv("CRON_SECRET", "s")
-    _route(monkeypatch, audit_payload={"ok": True, "audit": {"findings": []}})
+    _route(monkeypatch, audit_payload={"ok": True, "audit": {"mode": "passive_read_only", "findings": []}})
     assert sig.main() == 1
     out = capsys.readouterr().out
     assert "PASS" not in out
@@ -126,7 +126,7 @@ def test_main_known_signature_passes(monkeypatch, capsys, baseline):
         {"check": "audit:runtime:x", "detail_regex": "boom"},
     ]}))
     monkeypatch.setenv("CRON_SECRET", "s")
-    payload = {"ok": True, "audit": {"findings": [
+    payload = {"ok": True, "audit": {"mode": "passive_read_only", "findings": [
         {"status": "FAIL", "location": "runtime:x", "evidence": "boom 42"},
     ]}}
     _route(monkeypatch, audit_payload=payload)
