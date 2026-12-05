@@ -105,7 +105,7 @@ def test_the_reviewer_is_shown_the_providers_words_for_unzoned_values():
 # ------------------------------------------------------------ invalid -----
 
 @pytest.mark.parametrize("value,zone", [
-    (None, None), ("", None), ("   ", None), (True, None), (False, None),
+    (None, None), ("", None), ("   ", None), (True, "invalid"), (False, "invalid"),     # nonstring JSON is invalid
     ("garbage", "invalid"), ("2026-13-45", "invalid"), ("1796000000", "invalid"), ("yesterday", "invalid"),
     ("1 day ago", "invalid"), ({}, "invalid"), ([], "invalid"),
 ])

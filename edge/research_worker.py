@@ -35,7 +35,7 @@ import math
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from edge import research as RS
@@ -363,35 +363,66 @@ def _json(text: Optional[str]) -> Optional[Dict[str, Any]]:
 
 
 def _epoch_to_iso(ts: Optional[int]) -> Optional[str]:
-    return datetime.fromtimestamp(ts, tz=ET).isoformat() if ts else None
+    """An epoch as ISO text, TOTAL: US/Eastern when the instant is representable there, else the same
+    instant in UTC (exact, not a guess), else None. Epoch 0 is a real instant, not "missing". Never raises:
+    a render failure after the paid author call would leave no record and a stranded budget reservation."""
+    if ts is None or isinstance(ts, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=ET).isoformat()
+    except (OverflowError, OSError, ValueError, TypeError):
+        pass
+    try:
+        return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=ts)).isoformat()
+    except (OverflowError, ValueError, TypeError):
+        return None
 
 
 _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# The trailing UTC-offset text of an aware ISO string: +HH, +HH:MM, +HHMM, optionally (invalidly) +HH:MM:SS.
+_OFFSET_TAIL = re.compile(r"[+-](\d{2})(?::?(\d{2}))?(?::?(\d{2}))?$")
+
+
+def _offset_is_well_formed(raw: str) -> bool:
+    """Z, or +/-HH[:MM] with HH 00-23 and MM 00-59 and no seconds. Python itself would normalise
+    '+05:60' to +06:00 and accept '+05:30:45', silently shifting the instant."""
+    if raw.endswith("Z"):
+        return True
+    m = _OFFSET_TAIL.search(raw)
+    if not m:
+        return False
+    hh, mm, ss = m.group(1), m.group(2), m.group(3)
+    return ss is None and int(hh) <= 23 and (mm is None or int(mm) <= 59)
 
 
 def parse_published(value: Any) -> Tuple[Optional[int], Optional[str], Optional[str]]:
-    """(epoch, zone provenance, raw text) for a provider's `published_at` (A12-27).
+    """(epoch, zone provenance, raw text) for a provider's `published_at` (A12-27). TOTAL: never raises.
 
-    The instant is known only when the provider gave an explicit UTC offset (or Z). A value with no
-    zone -- a clock time or a bare date -- is NOT read in the server's zone (which made a 16:05 ET
-    release read as 11:05 ET on a UTC host) and NOT guessed into US/Eastern either: the epoch stays
-    None and the provider's own string is kept, so the reviewer is shown exactly what was claimed.
-    Independent of the host's TZ."""
-    if value is None or isinstance(value, bool):
+    The instant is known only when the provider gave a well-formed explicit UTC offset (or Z). A value with
+    no zone -- a clock time or a bare date -- is NOT read in the server's zone and NOT guessed into
+    US/Eastern: the epoch stays None and the provider's own string is kept. Only JSON strings are
+    accepted: a number, boolean, list or object is "invalid" (an int such as 20261203 is never a date).
+    A malformed offset (minutes >= 60, seconds, out of range) is "invalid", never normalised. Epoch 0
+    (1970-01-01T00:00:00Z) is a valid instant. Independent of the host's TZ."""
+    if value is None:
         return None, None, None
-    raw = str(value).strip()
-    if not raw:
-        return None, None, None
+    if not isinstance(value, str):
+        return None, "invalid", None
     try:
-        dt = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
-    except (TypeError, ValueError):
-        return None, "invalid", raw
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        return None, ("date_only" if _DATE_ONLY.match(raw) else "naive_unconverted"), raw
-    try:
+        raw = value.strip()
+        if not raw:
+            return None, None, None
+        try:
+            dt = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+        except (TypeError, ValueError):
+            return None, "invalid", raw
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None, ("date_only" if _DATE_ONLY.match(raw) else "naive_unconverted"), raw
+        if not _offset_is_well_formed(raw):
+            return None, "invalid", raw
         return int(dt.timestamp()), "explicit_offset", raw
-    except (OverflowError, OSError, ValueError):
-        return None, "invalid", raw
+    except Exception:  # noqa: BLE001 - overflow / platform limits: unusable, never fatal
+        return None, "invalid", None
 
 
 def _iso_to_epoch(s: Any) -> Optional[int]:
@@ -401,8 +432,12 @@ def _iso_to_epoch(s: Any) -> Optional[int]:
 def published_for_review(cit: "RS.Citation") -> Optional[str]:
     """What the reviewer is shown for one citation's publication time: the exact instant in ET when the
     provider gave an offset, else the provider's own words labelled as unzoned, else None."""
-    if cit.published_at:
-        return _epoch_to_iso(cit.published_at)
+    try:
+        if cit.published_at is not None:
+            return _epoch_to_iso(cit.published_at) or (
+                f"{cit.published_raw} (instant outside the displayable range)" if cit.published_raw else None)
+    except Exception:  # noqa: BLE001 - display only; never fatal after a paid call
+        return None
     if cit.published_zone == "date_only":
         return f"{cit.published_raw} (date only: no time or zone given)"
     if cit.published_zone == "naive_unconverted":
