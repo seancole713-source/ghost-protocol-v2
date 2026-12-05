@@ -1401,21 +1401,29 @@ def _watchlist_missing_symbol_pairs() -> list:
         return []
 
 
-def _models_needing_retrain() -> list:
+def _models_needing_retrain_strict() -> list:
     """Symbols with no loadable model, or one close enough to the 14-day serve
     expiry that it must be refreshed before it stops loading.
 
     Retraining anything else is not free: it rewrites model_sha256 and resets
     the proven-skill gate's forward-evidence count to zero. A model that still
     loads and is not near expiry is left alone so its evidence can accumulate.
+
+    RAISES if the inventory cannot be built, so a caller that must not mistake
+    "cannot tell" for "nothing is due" (the weekly job) can tell the two apart.
     """
+    expected = _build_train_symbol_list()
+    cov = _model_fleet_coverage()
+    due = cov["expiring_symbols"]
+    loadable = cov["loadable_symbols"]
+    return [(sym, atype) for sym, atype in expected
+            if sym not in loadable or sym in due]
+
+
+def _models_needing_retrain() -> list:
+    """Lenient form (coverage maintenance and other callers): [] when the inventory fails."""
     try:
-        expected = _build_train_symbol_list()
-        cov = _model_fleet_coverage()
-        due = cov["expiring_symbols"]
-        loadable = cov["loadable_symbols"]
-        return [(sym, atype) for sym, atype in expected
-                if sym not in loadable or sym in due]
+        return _models_needing_retrain_strict()
     except Exception:
         return []
 
@@ -2571,8 +2579,9 @@ async def lifespan(app: FastAPI):
         def _weekly_retrain():
             # A12-08: admission window, cadence guard and truthful outcome live in core.weekly_retrain
             # (WEEKLY_RETRAIN_MODE window|off|anytime; default window = Sat 08:00 - Sun 12:00 ET).
-            # The fleet is still _models_needing_retrain(), never the whole fleet (model_sha256 stays
-            # stable for skill evidence). State key and cadence env are unchanged.
+            # The fleet is still the due list (_models_needing_retrain_strict: raises if it cannot tell),
+            # never the whole fleet (model_sha256 stays stable for skill evidence). State key and cadence
+            # env are unchanged; the claim is an atomic compare-and-set and must be confirmed before training.
             from core import weekly_retrain as _wr
 
             def _read_last_ts():
@@ -2583,14 +2592,17 @@ async def lifespan(app: FastAPI):
                     _wr_row = _wcur.fetchone()
                     return int(_wr_row[0]) if _wr_row and _wr_row[0] else 0
 
-            def _claim(now_ts):
+            def _claim(now_ts, last_ts, min_interval_s):
+                # one compare-and-set statement on ghost_state: replicas serialise on the row lock, and
+                # db_conn commits on exit (a failed commit raises -> the claim is unconfirmed -> no training)
                 with db_conn() as _wc2:
                     _wcur2 = _wc2.cursor()
-                    _wcur2.execute(
-                        "INSERT INTO ghost_state(key,val) VALUES('last_weekly_retrain_ts',%s) "
-                        "ON CONFLICT(key) DO UPDATE SET val=EXCLUDED.val",
-                        (str(now_ts),),
-                    )
+                    ensure_ghost_state(_wcur2)
+                    return _wr.cas_claim(_wcur2, now_ts, min_interval_s)
+
+            def _release(now_ts, last_ts):
+                with db_conn() as _wc3:
+                    _wr.cas_release(_wc3.cursor(), now_ts, last_ts)
 
             def _purge():
                 return "legacy=%s v3=%s" % (_auto_purge_bad_models(), _purge_v3_stale_or_weak())
@@ -2598,7 +2610,8 @@ async def lifespan(app: FastAPI):
             try:
                 return _wr.run(_wr.Deps(
                     lock=_RETRAIN_JOB_LOCK, read_last_ts=_read_last_ts, claim=_claim,
-                    models_needing=_models_needing_retrain, train=_tv, purge=_purge, log=LOGGER,
+                    models_needing=_models_needing_retrain_strict, train=_tv, purge=_purge, log=LOGGER,
+                    release=_release, clock=time.time,
                 ), int(time.time()))
             except _wr.RetrainFailed:
                 raise                      # let the scheduler record a failed pass as failed

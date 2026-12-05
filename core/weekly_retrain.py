@@ -13,18 +13,28 @@ raised or returned all-failed. Now:
     anytime   the legacy behaviour (any hour, any day). Explicit opt-in only; NOT recommended.
   An unknown value falls back to `window` (conservative: never widens admission, never silently disables).
 
-The durable cadence guard (`last_weekly_retrain_ts`, WEEKLY_RETRAIN_MIN_INTERVAL_SEC) is unchanged and
-still written BEFORE training (it is the restart/duplicate claim), so a failed pass also consumes the week's
-slot -- documented trade-off, not changed here. The admission check runs first: outside the window the job
-touches neither the retrain lock, the database nor the trainer.
+The durable cadence guard (`last_weekly_retrain_ts`, WEEKLY_RETRAIN_MIN_INTERVAL_SEC) is unchanged. Order per
+poll: admission (poll time) -> lock -> read cooldown -> inventory -> CONFIRMED claim -> final FRESH ET
+admission check -> trainer. Inventory, claim and the final check can take a long time, so the last check reads
+the clock again; a pass admitted at 11:59:59 Sunday that reaches the trainer at/after noon (or on Monday) is
+refused (`outside_window_at_dispatch`), the claim is handed back (best effort) and nothing blocking sits between
+that check and the trainer call. A pass that HAS started is never cancelled and may run past the window.
 
-Outcome is classified honestly: `failed` (training raised, or reported no success), `partial`, `complete`.
-Only `complete` is logged as complete; `failed` additionally raises `RetrainFailed` AFTER the existing
-purge step, so the scheduler's own status stops reporting a failed pass as a healthy run.
+Fail closed before training: an unreadable cooldown (`state_unreadable`), a failed inventory
+(`inventory_failed` -- never reported as "nothing due"), or a claim that raised or was not confirmed
+(`claim_uncertain` / `claim_lost`). The claim is ONE compare-and-set statement on the existing
+ghost_state(key PRIMARY KEY, val) table, so replicas serialise on the row lock and only one wins; it never
+changes other ghost_state keys. A failed pass still uses up the week's slot (documented trade-off).
+
+Outcome counts are the real direction-model counts: train_and_validate returns passed/(symbols*2), recovered
+exactly as `models_trained`. `complete` only if EVERY attempted model passed; `partial` (a warning) for any
+other positive count (1/4 and 3/4 alike); zero, raised or an impossible ratio is `failed` and raises
+`RetrainFailed` AFTER the existing purge step, so the scheduler stops reporting it as a healthy run.
 """
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, List, Mapping, Optional
@@ -73,26 +83,80 @@ def admission(ts: float, env: Optional[Mapping[str, str]] = None) -> Admission:
     return Admission(False, m, "outside_window")
 
 
+MODELS_PER_SYMBOL = 2          # train_and_validate attempts a long and a short direction model per symbol
+CLAIM_KEY = "last_weekly_retrain_ts"
+
+# Compare-and-set on the existing ghost_state(key PRIMARY KEY, val TEXT) table: ONE statement, so the
+# row lock taken by ON CONFLICT serialises replicas. It succeeds (returns a row) only if the stored start
+# is absent or at least `min_interval_s` old -- exactly the cooldown rule -- and a competing replica that
+# lost the race gets no row.
+CLAIM_SQL = (
+    "INSERT INTO ghost_state(key,val) VALUES('" + CLAIM_KEY + "',%s) "
+    "ON CONFLICT(key) DO UPDATE SET val=EXCLUDED.val "
+    "WHERE (CASE WHEN ghost_state.val ~ '^[0-9]{1,12}$' THEN ghost_state.val::bigint ELSE 0 END) <= %s "
+    "RETURNING val"
+)
+RELEASE_SQL = "UPDATE ghost_state SET val=%s WHERE key='" + CLAIM_KEY + "' AND val=%s"
+
+
+def cas_claim(cur: Any, now_ts: int, min_interval_s: int) -> bool:
+    """True only if THIS call durably took the week's slot (cursor of an open transaction; the caller commits)."""
+    cur.execute(CLAIM_SQL, (str(int(now_ts)), int(now_ts) - int(min_interval_s)))
+    return cur.fetchone() is not None
+
+
+def cas_release(cur: Any, now_ts: int, prev_ts: int) -> bool:
+    """Give the slot back (only if it is still ours) when the pass was refused before training began."""
+    cur.execute(RELEASE_SQL, (str(int(prev_ts)), str(int(now_ts))))
+    return bool(cur.rowcount)
+
+
 @dataclass
 class Deps:
     lock: Any                                        # threading.Lock-like (acquire(blocking=False)/release())
-    read_last_ts: Callable[[], int]                  # durable last-start timestamp (0 = never); may raise
-    claim: Callable[[int], None]                     # durable write of the start timestamp; may raise
-    models_needing: Callable[[], list]               # [(symbol, asset_type)] due for refresh
+    read_last_ts: Callable[[], int]                  # durable last-start timestamp (0 = never); raising = unknown
+    claim: Callable[[int, int, int], bool]           # (now_ts, last_ts, min_interval_s) -> True iff CONFIRMED taken
+    models_needing: Callable[[], list]               # [(symbol, asset_type)] due; MUST raise if it cannot know
     train: Callable[[list], Any]                     # train_and_validate(syms) -> (model, ratio, ok)
     purge: Callable[[], Any]                         # existing post-run purge step
     log: Any                                         # logger-like: info/warning/debug
     env: Optional[Mapping[str, str]] = None
+    release: Optional[Callable[[int, int], Any]] = None   # (now_ts, last_ts): give the slot back on a late refusal
+    clock: Callable[[], float] = time.time           # the FRESH clock used for the final admission check
 
 
-def classify(trained: int, total: int, ok: bool, raised: bool) -> str:
-    if raised or not ok:
+def models_trained(ratio: Any, attempted: int) -> Optional[int]:
+    """Successful direction models recovered EXACTLY from train_and_validate's ratio
+    (passed / (symbols * MODELS_PER_SYMBOL)); None when the value cannot be one (uncertain -> failed)."""
+    try:
+        r = float(ratio)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(ratio, bool) or r != r or attempted <= 0 or not (0.0 <= r <= 1.0):
+        return None
+    n = round(r * attempted)
+    return int(n) if abs(r * attempted - n) < 1e-6 else None
+
+
+def classify(trained: Optional[int], attempted: int, ok: bool, raised: bool) -> str:
+    """failed: raised / not ok / zero or unknown models; complete: EVERY attempted model; else partial."""
+    if raised or not ok or not trained:
         return "failed"
-    return "complete" if total and trained >= total else "partial"
+    return "complete" if trained >= attempted else "partial"
+
+
+def _fail(deps: "Deps", status: str, msg: str) -> "RetrainFailed":
+    deps.log.warning("Weekly retrain " + msg)
+    return RetrainFailed(f"weekly retrain {status}: {msg}")
 
 
 def run(deps: Deps, now_ts: int) -> dict:
-    """One poll of the weekly retrain. Returns a small status dict; raises RetrainFailed on a failed pass."""
+    """One poll of the weekly retrain. Returns a small status dict; raises RetrainFailed on a failed pass.
+
+    Order: admission (poll time) -> lock -> read cooldown -> inventory -> CONFIRMED claim -> final FRESH
+    admission check -> train. Anything unknown (unreadable state, failed inventory, unconfirmed claim) fails
+    closed BEFORE training. Nothing but the clock read and one pure check sits between the last
+    durable step and the trainer call; an admitted pass is NOT cancelled and may outlive the window."""
     env = deps.env if deps.env is not None else os.environ
     adm = admission(now_ts, env)
     if not adm.allowed:
@@ -103,50 +167,67 @@ def run(deps: Deps, now_ts: int) -> dict:
         return {"status": "lock_busy"}
     try:
         min_interval_s = max(3600, int(env.get("WEEKLY_RETRAIN_MIN_INTERVAL_SEC", "604800")))
-        last_ts = 0
         try:
             last_ts = int(deps.read_last_ts() or 0)
-        except Exception as exc:  # noqa: BLE001
-            deps.log.warning("Weekly retrain state read failed: %s", str(exc)[:80])
+        except Exception as exc:  # noqa: BLE001 - cooldown unknown: never guess "never ran"
+            raise _fail(deps, "state_unreadable", "state read failed, not training: " + str(exc)[:80])
         if last_ts and (now_ts - last_ts) < min_interval_s:
             deps.log.info("Weekly retrain skipped: last run %ss ago (<%ss)", now_ts - last_ts, min_interval_s)
             return {"status": "cooldown"}
         try:
-            deps.claim(now_ts)
-        except Exception as exc:  # noqa: BLE001
-            deps.log.warning("Weekly retrain state write failed: %s", str(exc)[:80])
-        syms: List[Any] = deps.models_needing()
+            syms: List[Any] = list(deps.models_needing())
+        except Exception as exc:  # noqa: BLE001 - "cannot tell what is due" is not "nothing is due"
+            raise _fail(deps, "inventory_failed", "model inventory failed, not training: " + str(exc)[:80])
+        try:
+            confirmed = bool(deps.claim(now_ts, last_ts, min_interval_s))
+        except Exception as exc:  # noqa: BLE001 - an uncertain claim could double-train across replicas
+            raise _fail(deps, "claim_uncertain", "state claim not confirmed, not training: " + str(exc)[:80])
+        if not confirmed:
+            deps.log.info("Weekly retrain skipped: another process holds this week's claim")
+            return {"status": "claim_lost"}
         if not syms:
             deps.log.info(
                 "Weekly retrain: every watchlist symbol has a loadable model and none is near the "
                 "14-day expiry — skipping so model_sha256 stays stable for skill evidence")
             return {"status": "nothing_due"}
-        trained, ok, raised, err = 0, False, False, ""
+        # ---- final fresh check: selection and the claim may have taken a long time. NO blocking call below.
+        late = admission(deps.clock(), env)
+        if not late.allowed:
+            released = False
+            if deps.release is not None:
+                try:
+                    deps.release(now_ts, last_ts)
+                    released = True
+                except Exception:  # noqa: BLE001 - the slot stays used: conservative
+                    pass
+            deps.log.warning("Weekly retrain not started: window closed during selection (%s)", late.reason)
+            return {"status": "outside_window_at_dispatch", "mode": late.mode, "claim_released": released}
+        trained, ok, raised, err = None, False, False, ""
         try:
-            _, acc_ratio, ok = deps.train(syms)
-            trained = int(round(acc_ratio * len(syms))) if syms else 0
+            _, ratio, ok = deps.train(syms)
             ok = bool(ok)
+            trained = models_trained(ratio, MODELS_PER_SYMBOL * len(syms))
         except Exception as exc:  # noqa: BLE001
             raised, err = True, str(exc)[:80]
-            deps.log.warning("Weekly retrain failed: " + err)
-        failed = len(syms) - trained if not raised else len(syms)
-        trained = 0 if raised else trained
-        outcome = classify(trained, len(syms), ok, raised)
+        attempted = MODELS_PER_SYMBOL * len(syms)
+        outcome = classify(trained, attempted, ok, raised)
+        n = trained or 0
+        counts = f"{n}/{attempted} direction models trained ({len(syms)} symbols)"
         if outcome == "complete":
-            deps.log.info("Weekly retrain complete: " + str(trained) + " trained, " + str(failed) + " failed")
+            deps.log.info("Weekly retrain complete: " + counts)
         elif outcome == "partial":
-            deps.log.warning("Weekly retrain PARTIAL: " + str(trained) + " trained, " + str(failed) + " failed")
+            deps.log.warning("Weekly retrain PARTIAL: " + counts)
         else:
-            deps.log.warning("Weekly retrain FAILED: " + str(trained) + " trained, " + str(failed)
-                             + " failed" + (" (training raised: " + err + ")" if raised else ""))
+            why = (" (training raised: " + err + ")") if raised else (" (result uncertain)" if trained is None and ok else "")
+            deps.log.warning("Weekly retrain FAILED: " + counts + why)
         try:
             purged = deps.purge()
             deps.log.info("Weekly retrain purge: %s", purged)
         except Exception as exc:  # noqa: BLE001
             deps.log.warning("Weekly purge failed: " + str(exc)[:60])
         if outcome == "failed":
-            raise RetrainFailed(f"weekly retrain failed: {trained} trained, {failed} failed")
-        return {"status": outcome, "trained": trained, "failed": failed}
+            raise RetrainFailed(f"weekly retrain failed: {counts}")
+        return {"status": outcome, "models_trained": n, "models_attempted": attempted, "symbols": len(syms)}
     finally:
         try:
             deps.lock.release()

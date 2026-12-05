@@ -13,11 +13,18 @@ An unknown value falls back to `window`. Outside the window the job touches no l
 The cadence guard (`last_weekly_retrain_ts`, `WEEKLY_RETRAIN_MIN_INTERVAL_SEC`, default 604800) is unchanged and is
 still written before training (restart/duplicate claim), so a failed pass also uses up that week's slot.
 
-**Outcome truth.** `complete` only when every symbol trained; `PARTIAL` is a warning; `FAILED` (training raised, or it
-reported no success) logs `Weekly retrain FAILED`, still runs the existing purge step, then raises `RetrainFailed` so
-the scheduler's task status records a failure instead of a healthy run.
+**Start guard.** Order: admission → lock → read cooldown → inventory → confirmed claim → **final fresh ET check** →
+trainer. A pass admitted at 11:59:59 Sunday that reaches the trainer at/after noon (or Monday) is refused
+(`outside_window_at_dispatch`) and its claim is handed back; nothing blocking runs between that check and the trainer.
+Unreadable cooldown, failed inventory (never "nothing due"), or an unconfirmed claim fail closed before training.
+The claim is one atomic compare-and-set on the existing `ghost_state` table, so two replicas cannot both start.
 
-**Limits.** A pass that has started cannot be cancelled (a thread); the window closes ~16 h before the Monday
+**Outcome truth.** Counts are real direction models (`train_and_validate` attempts 2 per symbol). `complete` only when
+every attempted model trained; any other positive count (1/4, 3/4) is `PARTIAL` (a warning); zero, a raise or an
+impossible result is `FAILED`, logs `Weekly retrain FAILED`, still runs the existing purge, then raises `RetrainFailed`
+so the scheduler's task status records a failure.
+
+**Limits.** A pass that has started cannot be cancelled (a thread) and **may run past the window end**; the window closes ~16 h before the Monday
 04:00 ET pre-market, enough for the observed 4 h pass. `coverage_maintenance` and the startup coverage-gap training can
 still train at any hour (separate policies, not changed here).
 

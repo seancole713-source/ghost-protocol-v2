@@ -121,6 +121,7 @@ class World:
         self.last, self.syms = last, list(syms)
         self.train_fn = train or (lambda s: (None, 1.0, True))
         self.trained_calls, self.reads, self.claims, self.purges = [], 0, [], 0
+        self.attempted_claims = []
         self.lock = threading.Lock()
 
     def deps(self, env=None, log=None):
@@ -130,9 +131,13 @@ class World:
             w.reads += 1
             return w.last
 
-        def claim(t):
+        def claim(t, last, min_interval):
+            w.attempted_claims.append(t)
+            if w.last > t - min_interval:                         # the compare-and-set the real SQL performs
+                return False
             w.claims.append(t)
             w.last = t
+            return True
 
         def train(s):
             w.trained_calls.append(list(s))
@@ -142,7 +147,8 @@ class World:
             w.purges += 1
             return "purged"
         return WR.Deps(lock=w.lock, read_last_ts=read, claim=claim, models_needing=lambda: list(w.syms),
-                       train=train, purge=purge, log=log or Log(), env=env if env is not None else {})
+                       train=train, purge=purge, log=log or Log(), env=env if env is not None else {},
+                       clock=lambda: SAT)
 
 
 def ok_all(s):                         # ratio such that round(ratio*len) == len  -> every symbol trained
@@ -170,7 +176,7 @@ def test_off_mode_never_trains_even_in_the_window():
 def test_control_inside_the_window_it_trains_and_claims_first():
     w = World(last=ts(et(2026, 12, 1)), train=ok_all)
     out = WR.run(w.deps(), SAT)
-    assert out == {"status": "complete", "trained": 3, "failed": 0}
+    assert out == {"status": "complete", "models_trained": 6, "models_attempted": 6, "symbols": 3}
     assert w.claims == [SAT] and len(w.trained_calls) == 1 and w.purges == 1
 
 
@@ -237,50 +243,44 @@ def test_training_that_raises_is_failed_not_complete_and_still_purges():
     with pytest.raises(WR.RetrainFailed):
         WR.run(w.deps(log=log), SAT)
     txt = log.text()
-    assert "FAILED: 0 trained, 3 failed (training raised: provider timeout)" in txt
+    assert "FAILED: 0/6 direction models trained (3 symbols) (training raised: provider timeout)" in txt
     assert "complete" not in txt.lower()
     assert w.purges == 1 and w.claims == [SAT]
 
 
-@pytest.mark.parametrize("ret", [(None, 0.0, False), (None, 0.0, True), (None, 0.0, None)])
+@pytest.mark.parametrize("ret", [(None, 0.0, False), (None, 0.0, True), (None, 0.0, None), (None, None, True)])
 def test_an_all_failed_return_is_failed_and_raises(ret):
     log = Log()
     w = World(last=0, train=lambda s: ret)
-    if ret[2]:
-        out = WR.run(w.deps(log=log), SAT)                    # ok flag True but nothing trained: partial, not "complete"
-        assert out["status"] == "partial" and "complete" not in log.text().lower()
-    else:
-        with pytest.raises(WR.RetrainFailed):
-            WR.run(w.deps(log=log), SAT)
-        assert "complete" not in log.text().lower() and "FAILED: 0 trained, 3 failed" in log.text()
+    with pytest.raises(WR.RetrainFailed):
+        WR.run(w.deps(log=log), SAT)
+    assert "complete" not in log.text().lower() and "FAILED: 0/6 direction models trained" in log.text()
 
 
-def test_partial_is_a_warning_and_complete_only_when_everything_trained():
+def test_partial_is_a_warning_and_complete_only_when_every_direction_model_trained():
     log = Log()
-    w = World(last=0, train=lambda s: (None, 2 / 3, True))
+    w = World(last=0, train=lambda s: (None, 4 / 6, True))
     out = WR.run(w.deps(log=log), SAT)
-    assert out["status"] == "partial" and (out["trained"], out["failed"]) == (2, 1)
-    assert "PARTIAL: 2 trained, 1 failed" in log.text() and "complete" not in log.text().lower()
+    assert out["status"] == "partial" and (out["models_trained"], out["models_attempted"]) == (4, 6)
+    assert "PARTIAL: 4/6 direction models trained" in log.text() and "complete" not in log.text().lower()
     log2, w2 = Log(), World(last=0, train=ok_all)
-    assert WR.run(w2.deps(log=log2), SAT)["status"] == "complete" and "Weekly retrain complete: 3 trained, 0 failed" in log2.text()
+    assert WR.run(w2.deps(log=log2), SAT)["status"] == "complete"
+    assert "Weekly retrain complete: 6/6 direction models trained (3 symbols)" in log2.text()
 
 
 def test_classify_truth_table():
-    assert WR.classify(3, 3, True, False) == "complete"
-    assert WR.classify(2, 3, True, False) == "partial"
-    assert WR.classify(0, 3, False, False) == "failed"
-    assert WR.classify(3, 3, True, True) == "failed"
-    assert WR.classify(0, 0, True, False) == "partial"
+    assert WR.classify(6, 6, True, False) == "complete"
+    assert WR.classify(4, 6, True, False) == "partial"
+    assert WR.classify(1, 6, True, False) == "partial"
+    assert WR.classify(0, 6, True, False) == "failed"
+    assert WR.classify(0, 6, False, False) == "failed"
+    assert WR.classify(None, 6, True, False) == "failed"
+    assert WR.classify(6, 6, True, True) == "failed"
 
 
-def test_nothing_due_and_state_failures_keep_their_previous_behaviour():
+def test_nothing_due_still_claims_the_week_and_does_not_train():
     w = World(last=0, syms=())
-    assert WR.run(w.deps(), SAT)["status"] == "nothing_due" and w.trained_calls == []
-    w2 = World(last=0, train=ok_all)
-    d = w2.deps()
-    d.read_last_ts = lambda: (_ for _ in ()).throw(OSError("db"))
-    d.claim = lambda t: (_ for _ in ()).throw(OSError("db"))
-    assert WR.run(d, SAT)["status"] == "complete"             # unreadable/unwritable state: unchanged (proceed)
+    assert WR.run(w.deps(), SAT)["status"] == "nothing_due" and w.trained_calls == [] and w.claims == [SAT]
 
 
 def test_the_module_imports_nothing_that_can_train_reach_a_network_or_place_orders():
@@ -291,7 +291,7 @@ def test_the_module_imports_nothing_that_can_train_reach_a_network_or_place_orde
             roots |= {a.name.split(".")[0] for a in n.names}
         elif isinstance(n, ast.ImportFrom):
             roots.add((n.module or "").split(".")[0])
-    assert roots <= {"__future__", "os", "dataclasses", "datetime", "typing", "zoneinfo"}, roots
+    assert roots <= {"__future__", "os", "time", "dataclasses", "datetime", "typing", "zoneinfo"}, roots
 
 
 # ---------------------------------- the real wiring in wolf_app (AST-extracted) ---
@@ -307,14 +307,24 @@ def _wrapper(env=None, now=None, train=None, needing=None, raise_in_db=False, lo
     class Cur:
         row = None
 
+        rowcount = 0
+
         def execute(self, sql, params=()):
             seen["db"] += 1
             if raise_in_db:
                 raise OSError("db")
             if sql.startswith("SELECT"):
                 Cur.row = (state["val"],)
-            elif sql.startswith("INSERT"):
-                state["val"] = params[0]
+            elif sql.startswith("INSERT"):                         # the CAS: take the slot iff last <= threshold
+                if int(state["val"]) <= params[1]:
+                    state["val"] = params[0]
+                    Cur.row = (params[0],)
+                else:
+                    Cur.row = None
+            elif sql.startswith("UPDATE"):
+                Cur.rowcount = 1 if state["val"] == params[1] else 0
+                if Cur.rowcount:
+                    state["val"] = params[0]
 
         def fetchone(self):
             return Cur.row
@@ -334,7 +344,7 @@ def _wrapper(env=None, now=None, train=None, needing=None, raise_in_db=False, lo
     lg = log or Log()
     g = dict(os=os, time=T, db_conn=db_conn, ensure_ghost_state=lambda c: None, LOGGER=lg,
              _RETRAIN_JOB_LOCK=threading.Lock(),
-             _models_needing_retrain=needing or (lambda: [("AAA", "stock"), ("BBB", "stock")]),
+             _models_needing_retrain_strict=needing or (lambda: [("AAA", "stock"), ("BBB", "stock")]),
              _tv=lambda s: (seen["train"].append(list(s)) or (train or ok_all)(s)),
              _auto_purge_bad_models=lambda: seen.__setitem__("purge", seen["purge"] + 1) or 0,
              _purge_v3_stale_or_weak=lambda: 0)
@@ -376,8 +386,10 @@ def test_the_wired_job_honours_off_and_anytime(monkeypatch):
 
 def test_the_wired_job_keeps_the_outer_error_swallow_for_unexpected_failures(monkeypatch):
     monkeypatch.delenv(WR.MODE_ENV, raising=False)
-    f, seen, lg = _wrapper(now=SAT, needing=lambda: (_ for _ in ()).throw(KeyError("x")))
-    assert f() is None and "Weekly retrain error" in lg.text() and seen["train"] == []
+    f, seen, lg = _wrapper(now=SAT, raise_in_db=True)           # db unreadable -> fail closed via RetrainFailed
+    with pytest.raises(WR.RetrainFailed):
+        f()
+    assert seen["train"] == []
 
 
 def test_the_scheduler_registration_is_unchanged():
