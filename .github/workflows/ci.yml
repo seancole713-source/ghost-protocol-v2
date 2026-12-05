@@ -222,19 +222,10 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Run deploy go/no-go
-        run: bash scripts/go-no-go.sh
-
-      - name: Verify prediction evidence APIs
+      - name: Verify the live release on the settled deployment
         env:
           EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
-        run: python3 scripts/verify_prediction_pipeline.py
-
-      - name: Require zero critical health-audit findings
-        run: python3 scripts/verify_health_audit.py
-
-      - name: Alert on new ERROR signatures
-        run: python3 scripts/check_error_signatures.py
+        run: python3 scripts/verify_deployed_release.py
 
   browser-offline-candidate:
     if: github.event_name == 'pull_request'

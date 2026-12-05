@@ -27,7 +27,12 @@ import requests
 AUDIT_QUERY = "auto_fix=false&persist=false"
 
 def _fetch_json(url: str, *, method: str = "GET", headers: Dict[str, str] | None = None) -> Dict[str, Any]:
-    resp = requests.request(method=method, url=url, headers=headers or {}, timeout=30)
+    resp = requests.request(
+        method=method, url=url, headers=headers or {}, timeout=30,
+        allow_redirects=False,
+    )
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError("Unexpected redirect from release evidence endpoint")
     resp.raise_for_status()
     return json.loads(resp.text)
 
