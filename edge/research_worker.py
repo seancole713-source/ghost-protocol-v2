@@ -366,11 +366,48 @@ def _epoch_to_iso(ts: Optional[int]) -> Optional[str]:
     return datetime.fromtimestamp(ts, tz=ET).isoformat() if ts else None
 
 
-def _iso_to_epoch(s: Any) -> Optional[int]:
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_published(value: Any) -> Tuple[Optional[int], Optional[str], Optional[str]]:
+    """(epoch, zone provenance, raw text) for a provider's `published_at` (A12-27).
+
+    The instant is known only when the provider gave an explicit UTC offset (or Z). A value with no
+    zone -- a clock time or a bare date -- is NOT read in the server's zone (which made a 16:05 ET
+    release read as 11:05 ET on a UTC host) and NOT guessed into US/Eastern either: the epoch stays
+    None and the provider's own string is kept, so the reviewer is shown exactly what was claimed.
+    Independent of the host's TZ."""
+    if value is None or isinstance(value, bool):
+        return None, None, None
+    raw = str(value).strip()
+    if not raw:
+        return None, None, None
     try:
-        return int(datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp())
+        dt = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
     except (TypeError, ValueError):
-        return None
+        return None, "invalid", raw
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None, ("date_only" if _DATE_ONLY.match(raw) else "naive_unconverted"), raw
+    try:
+        return int(dt.timestamp()), "explicit_offset", raw
+    except (OverflowError, OSError, ValueError):
+        return None, "invalid", raw
+
+
+def _iso_to_epoch(s: Any) -> Optional[int]:
+    return parse_published(s)[0]
+
+
+def published_for_review(cit: "RS.Citation") -> Optional[str]:
+    """What the reviewer is shown for one citation's publication time: the exact instant in ET when the
+    provider gave an offset, else the provider's own words labelled as unzoned, else None."""
+    if cit.published_at:
+        return _epoch_to_iso(cit.published_at)
+    if cit.published_zone == "date_only":
+        return f"{cit.published_raw} (date only: no time or zone given)"
+    if cit.published_zone == "naive_unconverted":
+        return f"{cit.published_raw} (no time zone given: not converted)"
+    return None
 
 
 def to_claims(symbol: str, raw: Dict[str, Any], *, made_at: int) -> List[RS.Claim]:
@@ -379,7 +416,7 @@ def to_claims(symbol: str, raw: Dict[str, Any], *, made_at: int) -> List[RS.Clai
         if not isinstance(c, dict):
             continue
         cits = tuple(RS.Citation(str(x.get("url") or ""), made_at - 1, str(x.get("quote") or ""),
-                                 _iso_to_epoch(x.get("published_at")))
+                                 *parse_published(x.get("published_at")))
                      for x in c.get("citations") or [] if isinstance(x, dict))
         val = c.get("value")
         out.append(RS.Claim(symbol=symbol.upper(), kind=str(c.get("kind") or "other"),
@@ -525,7 +562,7 @@ def _research_symbol(client, store, *, symbol: str, day: str, now: int, http=Non
                 budget_left=None if budget_left is None else max(0, budget_left - c1), claims=[
                 {"kind": c.kind, "statement": c.statement,
                  "quotes": [x.quote for x in c.citations], "urls": [x.url for x in c.citations],
-                 "published_at": [_epoch_to_iso(x.published_at) for x in c.citations],
+                 "published_at": [published_for_review(x) for x in c.citations],
                  "unknowns": list(c.unknowns)}
                 for c in claims])
             if review_raw is not None:
