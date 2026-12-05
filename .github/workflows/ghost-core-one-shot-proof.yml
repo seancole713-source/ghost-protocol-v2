@@ -1,0 +1,105 @@
+name: Ghost CORE one-shot Chromium proof
+
+on:
+  push:
+    branches: ['proof/ghost-core-6b65b369-20261205-3c87d4']
+
+permissions:
+  contents: read
+
+jobs:
+  offline-browser:
+    if: >-
+      github.repository == 'seancole713-source/ghost-protocol-v2' &&
+      github.ref == 'refs/heads/proof/ghost-core-6b65b369-20261205-3c87d4' &&
+      github.event.created == true && github.event.deleted == false &&
+      github.run_attempt == '1' &&
+      github.actor == 'seancole713-source' &&
+      github.triggering_actor == 'seancole713-source'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CORE: 6b65b369dadaf76ba8d5b36074ff3645dbcb58db
+      CORE_TREE: 0fadef493c23c5748ae196b9153668d3f93a9540
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check candidate identity before dependency setup
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 "$GITHUB_SHA")" = "$GITHUB_SHA $CORE"
+          test "$(git rev-parse "$CORE^{tree}")" = "$CORE_TREE"
+          test "$(git diff --name-status "$CORE" "$GITHUB_SHA")" = \
+            "$(printf 'A\t.github/workflows/ghost-core-one-shot-proof.yml')"
+          printf 'wrapper=%s\ncandidate=%s\ntree=%s\n' "$GITHUB_SHA" "$CORE" "$CORE_TREE"
+
+      - name: Bootstrap only reviewed dependencies; run the exact fixture offline
+        run: |
+          test "$(uname -m)" = 'x86_64'
+          proof="$(mktemp -d "$RUNNER_TEMP/ghost-core-proof.XXXXXXXX")"
+          cd "$proof"
+          mkdir -m 755 input bootstrap node npm-home docker-config
+          export DOCKER_CONFIG="$proof/docker-config"
+          unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+          docker=(docker --host=unix:///var/run/docker.sock)
+          "${docker[@]}" version --format '{{.Server.Version}}'
+          git -C "$GITHUB_WORKSPACE" archive "$CORE" package.json package-lock.json | tar -x -C bootstrap
+          (
+            cd bootstrap
+            sha256sum -c <<'PINNED_MANIFESTS'
+          183ddd2849c4d91df00b6e09fd013c60aad1786fe163b23ac9154c3420430be7  package.json
+          210cc3ee67ba007efa3dfd1f5d87b3596f578285ba031690e94625510c840544  package-lock.json
+          PINNED_MANIFESTS
+          )
+
+          # Existing CI uses Node 20; use the explicit vendor Linux/x64 release.
+          archive=node-v20.20.2-linux-x64.tar.xz
+          curl --fail --silent --show-error --proto '=https' --max-time 90 \
+            --output "$archive" "https://nodejs.org/dist/v20.20.2/$archive"
+          printf '%s  %s\n' df770b2a6f130ed8627c9782c988fda9669fa23898329a61a871e32f965e007d "$archive" | sha256sum -c -
+          tar -xJf "$archive" -C node --strip-components=1
+          (
+            cd bootstrap
+            env -i "PATH=$proof/node/bin:/usr/bin:/bin" "HOME=$proof/npm-home" \
+              npm ci --ignore-scripts --no-audit --no-fund --omit=optional \
+              --userconfig=/dev/null --globalconfig=/dev/null --registry=https://registry.npmjs.org/
+          )
+
+          # Registry digest published by Microsoft for Playwright v1.59.1-noble.
+          image=mcr.microsoft.com/playwright@sha256:b0ab6f3cb99aa7803adbc14d9027ec1785fc6e433b97e134e0f8fe61683b6b53
+          "${docker[@]}" pull --platform=linux/amd64 "$image"
+          git -C "$GITHUB_WORKSPACE" archive "$CORE" cockpit.html static/base.css playwright.config.ts \
+            e2e/cockpit.layout.spec.ts e2e/portfolio-readonly.spec.ts e2e/read-only-browser.ts e2e/safe-test.ts |
+            tar -x -C input
+          mv bootstrap/node_modules input/node_modules
+
+          "${docker[@]}" run --rm --interactive --init --pull=never --platform=linux/amd64 --network=none --read-only \
+            --user=pwuser --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=384 --shm-size=256m \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=536870912 \
+            --mount "type=bind,source=$proof/input,target=/proof,readonly" \
+            --mount "type=bind,source=$proof/node/bin/node,target=/usr/local/bin/node,readonly" \
+            --workdir=/proof --entrypoint=/usr/bin/env "$image" -i \
+            PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp CI=true \
+            BASE_URL=https://offline-layout.invalid PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+            PLAYWRIGHT_JSON_OUTPUT_FILE=/tmp/ghost-browser-results.json \
+            /bin/bash -euo pipefail -s <<'OFFLINE_TEST'
+          test "$(node --version)" = v20.20.2
+          test "$(id -u)" != 0
+          test ! -S /var/run/docker.sock
+          grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+          grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
+          node -e 'if (Object.values(require("node:os").networkInterfaces()).flat().some(i => !i.internal)) process.exit(1)'
+          node node_modules/@playwright/test/cli.js test e2e/cockpit.layout.spec.ts e2e/portfolio-readonly.spec.ts \
+            --project=desktop-chromium --project=mobile-chromium --workers=1 \
+            --output=/tmp/ghost-browser-artifacts --reporter=line,json
+          node -e 'const s = require("/tmp/ghost-browser-results.json").stats;
+            if (s.expected !== 6 || s.skipped !== 0 || s.unexpected !== 0 || s.flaky !== 0) process.exit(1)'
+          OFFLINE_TEST
+          printf 'CORE Chromium fixture PASS: 2 layout + 4 portfolio guard tests; no app or live access.\n'
