@@ -378,21 +378,14 @@ def _epoch_to_iso(ts: Optional[int]) -> Optional[str]:
         return None
 
 
-_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-# The trailing UTC-offset text of an aware ISO string: +HH, +HH:MM, +HHMM, optionally (invalidly) +HH:MM:SS.
-_OFFSET_TAIL = re.compile(r"[+-](\d{2})(?::?(\d{2}))?(?::?(\d{2}))?$")
-
-
-def _offset_is_well_formed(raw: str) -> bool:
-    """Z, or +/-HH[:MM] with HH 00-23 and MM 00-59 and no seconds. Python itself would normalise
-    '+05:60' to +06:00 and accept '+05:30:45', silently shifting the instant."""
-    if raw.endswith("Z"):
-        return True
-    m = _OFFSET_TAIL.search(raw)
-    if not m:
-        return False
-    hh, mm, ss = m.group(1), m.group(2), m.group(3)
-    return ss is None and int(hh) <= 23 and (mm is None or int(mm) <= 59)
+# Require a complete calendar date, separator and clock before assigning an instant.
+_DATE_ONLY = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})")
+_PUBLISHED_CLOCK = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:[.,][0-9]{1,6})?)?"
+    r"(?P<zone>Z|[+-](?P<hour>[0-9]{2})(?::?(?P<minute>[0-9]{2}))?)?"
+)
+_EPOCH_WALL = datetime(1970, 1, 1)
 
 
 def parse_published(value: Any) -> Tuple[Optional[int], Optional[str], Optional[str]]:
@@ -412,15 +405,21 @@ def parse_published(value: Any) -> Tuple[Optional[int], Optional[str], Optional[
         raw = value.strip()
         if not raw:
             return None, None, None
-        try:
-            dt = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
-        except (TypeError, ValueError):
+        if _DATE_ONLY.fullmatch(raw):
+            datetime.fromisoformat(raw)  # Validate day/month without making it an instant.
+            return None, "date_only", raw
+        clock = _PUBLISHED_CLOCK.fullmatch(raw)
+        if not clock:
             return None, "invalid", raw
-        if dt.tzinfo is None or dt.utcoffset() is None:
-            return None, ("date_only" if _DATE_ONLY.match(raw) else "naive_unconverted"), raw
-        if not _offset_is_well_formed(raw):
+        if clock["hour"] is not None and (int(clock["hour"]) > 23 or int(clock["minute"] or "0") > 59):
             return None, "invalid", raw
-        return int(dt.timestamp()), "explicit_offset", raw
+        dt = datetime.fromisoformat(raw[:-1] + "+00:00" if clock["zone"] == "Z" else raw)
+        offset = dt.utcoffset()
+        if offset is None:
+            return None, "naive_unconverted", raw
+        # Floor fractions without float rounding, even beyond datetime's UTC year range.
+        elapsed = dt.replace(tzinfo=None) - _EPOCH_WALL - offset
+        return elapsed.days * 86400 + elapsed.seconds, "explicit_offset", raw
     except Exception:  # noqa: BLE001 - overflow / platform limits: unusable, never fatal
         return None, "invalid", None
 

@@ -76,7 +76,8 @@ HOSTILE_EXPLICIT = ["0001-01-01T00:00:00Z", "0001-01-01T00:00:00+23:59", "9999-1
                     "9999-12-31T23:59:59Z", "0001-01-01T00:00:00-23:59"]
 HOSTILE_MALFORMED = ["2026-12-03T16:05:00+05:60", "2026-12-03T16:05:00-05:99", "2026-12-03T16:05:00+0560",
                      "2026-12-03T16:05:00+05:30:45", "2026-12-03T16:05:00+24:00", "2026-12-03T16:05:00z",
-                     "2026-12-03T16:05:00+5:00"]
+                     "2026-12-03T16:05:00+5:00", "2026-12-03+05:00Z", "2026-12-03-05:00Z",
+                     "2026-12-03T16", "2026-12-03/16:05:00Z"]
 NONSTRING = [20261203, 1796000000, 1.5, True, False, {}, [], ["2026-12-03T00:00:00Z"], {"v": "2026-12-03T00:00:00Z"}]
 OFFSETLESS = ["2026-12-03T16:05:00", "2026-12-03 16:05:00", "2026-12-03", "2026-07-02T16:05:00", "20261203"]
 
@@ -98,7 +99,7 @@ def test_the_openai_review_path_survives_any_published_at_and_reconciles_the_res
     assert b["spent_usd"] == pytest.approx(out["cost_usd"], abs=1e-3) and b["spent_usd"] > 0
     assert c.held_during_call[0] and sum(c.held_during_call[0].values()) == pytest.approx(1.5)   # held while it ran
     assert len(h.posts) == 1                                                  # the reviewer really received the message
-    store.claim(f"research:{DAY}:SHOP", owner="next", ttl_s=1, now=NOW)       # lease was released: claimable at once
+    assert store.claim(f"research:{DAY}:SHOP", owner="next", ttl_s=1, now=NOW)       # lease was released: claimable at once
 
 
 @pytest.mark.parametrize("value", HOSTILE_EXPLICIT + HOSTILE_MALFORMED + NONSTRING + ["1970-01-01T00:00:00Z"])
@@ -116,6 +117,8 @@ def test_the_claude_review_path_is_equally_unaffected(value):
     ("9999-12-31T23:59:59-23:59", "(instant outside the displayable range)"),
     ("1970-01-01T00:00:00Z", "1969-12-31T19:00:00-05:00"),                   # epoch zero is a real instant
     ("1970-01-01T00:00:00+00:00", "1969-12-31T19:00:00-05:00"),
+    ("1969-12-31T23:59:59.5Z", "1969-12-31T18:59:59-05:00"),
+    ("9999-12-31T23:59:59.999999Z", "9999-12-31T18:59:59-05:00"),
 ])
 def test_the_reviewer_is_shown_a_true_rendering_or_an_honest_label(openai_env, value, shown):
     store, h = MemoryStore(), OAIHttp()
