@@ -2569,77 +2569,41 @@ async def lifespan(app: FastAPI):
         # Weekly model retrain — keeps models fresh as market conditions change
         from core.signal_engine import train_and_validate as _tv
         def _weekly_retrain():
-            _lock_acquired = False
+            # A12-08: admission window, cadence guard and truthful outcome live in core.weekly_retrain
+            # (WEEKLY_RETRAIN_MODE window|off|anytime; default window = Sat 08:00 - Sun 12:00 ET).
+            # The fleet is still _models_needing_retrain(), never the whole fleet (model_sha256 stays
+            # stable for skill evidence). State key and cadence env are unchanged.
+            from core import weekly_retrain as _wr
+
+            def _read_last_ts():
+                with db_conn() as _wc:
+                    _wcur = _wc.cursor()
+                    ensure_ghost_state(_wcur)
+                    _wcur.execute("SELECT val FROM ghost_state WHERE key='last_weekly_retrain_ts'")
+                    _wr_row = _wcur.fetchone()
+                    return int(_wr_row[0]) if _wr_row and _wr_row[0] else 0
+
+            def _claim(now_ts):
+                with db_conn() as _wc2:
+                    _wcur2 = _wc2.cursor()
+                    _wcur2.execute(
+                        "INSERT INTO ghost_state(key,val) VALUES('last_weekly_retrain_ts',%s) "
+                        "ON CONFLICT(key) DO UPDATE SET val=EXCLUDED.val",
+                        (str(now_ts),),
+                    )
+
+            def _purge():
+                return "legacy=%s v3=%s" % (_auto_purge_bad_models(), _purge_v3_stale_or_weak())
+
             try:
-                if not _RETRAIN_JOB_LOCK.acquire(blocking=False):
-                    LOGGER.info("Weekly retrain skipped: retrain lock busy")
-                    return
-                _lock_acquired = True
-                min_interval_s = max(3600, int(os.getenv("WEEKLY_RETRAIN_MIN_INTERVAL_SEC", "604800")))
-                now_ts = int(time.time())
-                last_ts = 0
-                try:
-                    with db_conn() as _wc:
-                        _wcur = _wc.cursor()
-                        ensure_ghost_state(_wcur)
-                        _wcur.execute("SELECT val FROM ghost_state WHERE key='last_weekly_retrain_ts'")
-                        _wr = _wcur.fetchone()
-                        last_ts = int(_wr[0]) if _wr and _wr[0] else 0
-                except Exception as _wse:
-                    LOGGER.warning("Weekly retrain state read failed: %s", str(_wse)[:80])
-                if last_ts and (now_ts - last_ts) < min_interval_s:
-                    LOGGER.info(
-                        "Weekly retrain skipped: last run %ss ago (<%ss)",
-                        now_ts - last_ts, min_interval_s
-                    )
-                    return
-                try:
-                    with db_conn() as _wc2:
-                        _wcur2 = _wc2.cursor()
-                        _wcur2.execute(
-                            "INSERT INTO ghost_state(key,val) VALUES('last_weekly_retrain_ts',%s) "
-                            "ON CONFLICT(key) DO UPDATE SET val=EXCLUDED.val",
-                            (str(now_ts),),
-                        )
-                except Exception as _wse2:
-                    LOGGER.warning("Weekly retrain state write failed: %s", str(_wse2)[:80])
-                # Was _v3_train_collect_symbols() — the entire fleet, every
-                # 7 days. Each pass rewrote every model_sha256, and
-                # proven_skill_gate counts resolved outcomes at the CURRENT
-                # sha, needing 10. Measured live: lanes accrue ~0.64 resolved
-                # outcomes/day, so a 7-day rotation caps a lane at ~4.5 and the
-                # gate could never be satisfied by any model, however good.
-                syms = _models_needing_retrain()
-                if not syms:
-                    LOGGER.info(
-                        "Weekly retrain: every watchlist symbol has a loadable "
-                        "model and none is near the 14-day expiry — skipping so "
-                        "model_sha256 stays stable for skill evidence"
-                    )
-                    return
-                trained, failed = 0, len(syms)
-                try:
-                    # train_and_validate expects one list of (symbol, asset_type), not per-symbol calls
-                    _, acc_ratio, _ok = _tv(syms)
-                    trained = int(round(acc_ratio * len(syms))) if syms else 0
-                    failed = len(syms) - trained
-                except Exception as _e:
-                    LOGGER.warning("Weekly retrain failed: " + str(_e)[:80])
-                LOGGER.info("Weekly retrain complete: " + str(trained) + " trained, " + str(failed) + " failed")
-                try:
-                    purged = _auto_purge_bad_models()
-                    pv = _purge_v3_stale_or_weak()
-                    LOGGER.info("Weekly retrain purge: legacy=%s v3=%s", purged, pv)
-                except Exception as _pe:
-                    LOGGER.warning("Weekly purge failed: "+str(_pe)[:60])
+                return _wr.run(_wr.Deps(
+                    lock=_RETRAIN_JOB_LOCK, read_last_ts=_read_last_ts, claim=_claim,
+                    models_needing=_models_needing_retrain, train=_tv, purge=_purge, log=LOGGER,
+                ), int(time.time()))
+            except _wr.RetrainFailed:
+                raise                      # let the scheduler record a failed pass as failed
             except Exception as _e:
                 LOGGER.warning("Weekly retrain error: "+str(_e)[:80])
-            finally:
-                if _lock_acquired:
-                    try:
-                        _RETRAIN_JOB_LOCK.release()
-                    except Exception:
-                        pass
         # POLL hourly; the CADENCE is enforced by _weekly_retrain itself against
         # last_weekly_retrain_ts in ghost_state (WEEKLY_RETRAIN_MIN_INTERVAL_SEC,
         # default 604800). Registering at 604800 meant the job could never fire:

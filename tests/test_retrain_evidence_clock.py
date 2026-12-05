@@ -154,11 +154,14 @@ def test_no_retrain_path_falls_back_to_the_whole_fleet():
 
     src = (Path(__file__).resolve().parents[1] / "wolf_app.py").read_text(encoding="utf-8")
     weekly = src.index("def _weekly_retrain")
-    window = src[weekly:weekly + 3000]
+    window = src[weekly:src.index("# POLL hourly; the CADENCE", weekly)]
+    mod = (Path(__file__).resolve().parents[1] / "core" / "weekly_retrain.py").read_text(encoding="utf-8")
 
-    assert "_models_needing_retrain()" in window
-    assert "syms = _v3_train_collect_symbols()" not in window, \
+    # A12-08: the job body moved to core/weekly_retrain.py; the fleet is injected from wolf_app.
+    assert "models_needing=_models_needing_retrain," in window
+    assert "_v3_train_collect_symbols" not in window and "_v3_train_collect_symbols" not in mod, \
         "weekly retrain still blankets the fleet"
+    assert "deps.models_needing()" in mod
 
     cov = src.index("def _coverage_maintenance_job")
     cov_window = src[cov:cov + 4000]

@@ -102,10 +102,11 @@ def test_weekly_retrain_carries_a_timeout_for_full_fleet_runs():
 def test_cadence_is_still_enforced_by_the_durable_db_gate():
     """Polling hourly must not mean retraining hourly — the ghost_state
     timestamp check is what keeps it weekly, and it survives restarts."""
-    src = (ROOT / "wolf_app.py").read_text(encoding="utf-8")
+    # A12-08: the gate moved verbatim into core/weekly_retrain.py; the state key stays in wolf_app.py.
+    src = (ROOT / "core" / "weekly_retrain.py").read_text(encoding="utf-8")
+    assert "last_weekly_retrain_ts" in (ROOT / "wolf_app.py").read_text(encoding="utf-8")
 
     assert "WEEKLY_RETRAIN_MIN_INTERVAL_SEC" in src
-    assert "last_weekly_retrain_ts" in src
     assert 'if last_ts and (now_ts - last_ts) < min_interval_s:' in src, (
         "the durable cadence gate is gone — with an hourly poll and no DB "
         "check this would retrain every hour"
