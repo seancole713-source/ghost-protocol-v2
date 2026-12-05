@@ -30,13 +30,22 @@ Outcome counts are the real direction-model counts: train_and_validate returns p
 exactly as `models_trained`. `complete` only if EVERY attempted model passed; `partial` (a warning) for any
 other positive count (1/4 and 3/4 alike); zero, raised or an impossible ratio is `failed` and raises
 `RetrainFailed` AFTER the existing purge step, so the scheduler stops reporting it as a healthy run.
+
+Claim expiry and window ownership (A12-08 expiry): a claim belongs to the poll that took it. After ALL the
+blocking work (cooldown read, inventory, claim) the one fresh clock reading must show that (1) in `window`
+mode the clock is in the SAME weekend window as the poll (`window_id`; a claim taken in one weekend can never
+dispatch in a later one), (2) the claim is younger than the cooldown in every mode, including the explicit
+`anytime` override (from `claim_ts + cooldown` another replica may legitimately win the compare-and-set, so
+this one must stand down) and (3) the clock itself was readable and finite (`clock_uncertain`). Any refusal
+hands the claim back; `claim_released` is True only when the release reported that the matching row was
+restored AND the transaction committed (`release_claim`), never merely because nothing raised.
 """
 from __future__ import annotations
 
 import os
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, List, Mapping, Optional
 from zoneinfo import ZoneInfo
 
@@ -70,6 +79,31 @@ def in_window(ts: float) -> bool:
     t = datetime.fromtimestamp(ts, ET)
     cur = (t.weekday(), t.hour, t.minute)
     return WINDOW_OPEN <= cur < WINDOW_CLOSE
+
+
+def window_id(ts: float) -> Optional[str]:
+    """Identity of the weekend window containing `ts`: the ET date of its Saturday (ISO), None outside it.
+    Saturday 08:00 .. Sunday 11:59:59 is one window; the next Saturday is a different one."""
+    if not in_window(ts):
+        return None
+    t = datetime.fromtimestamp(ts, ET)
+    return (t.date() - timedelta(days=t.weekday() - WINDOW_OPEN[0])).isoformat()
+
+
+def dispatch_refusal(now_ts: float, late_ts: float, min_interval_s: int,
+                     env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Pure final check, run on ONE fresh clock reading after all blocking work. None = may dispatch;
+    otherwise the refusal status. `now_ts` is the poll time that took (and stamped) the claim."""
+    late = admission(late_ts, env)
+    if not late.allowed:
+        return "outside_window_at_dispatch"
+    if late.mode == "window":
+        mine = window_id(now_ts)
+        if mine is None or mine != window_id(late_ts):
+            return "claim_expired_at_dispatch"          # a claim taken in another (or no) window
+    if late_ts - now_ts >= min_interval_s:
+        return "claim_expired_at_dispatch"              # another replica may now legitimately own the slot
+    return None
 
 
 def admission(ts: float, env: Optional[Mapping[str, str]] = None) -> Admission:
@@ -111,6 +145,15 @@ def cas_release(cur: Any, now_ts: int, prev_ts: int) -> bool:
     return bool(cur.rowcount)
 
 
+def release_claim(conn_ctx: Callable[[], Any], now_ts: int, prev_ts: int) -> bool:
+    """Hand the slot back in its own transaction. True ONLY if the matching row (still holding OUR value)
+    was restored and the transaction committed: `conn_ctx` is db_conn-like (commit on a clean exit; a failed
+    commit raises, which the caller reports as not released). A row someone else owns is left untouched."""
+    with conn_ctx() as conn:
+        restored = bool(cas_release(conn.cursor(), now_ts, prev_ts))
+    return restored
+
+
 @dataclass
 class Deps:
     lock: Any                                        # threading.Lock-like (acquire(blocking=False)/release())
@@ -121,7 +164,7 @@ class Deps:
     purge: Callable[[], Any]                         # existing post-run purge step
     log: Any                                         # logger-like: info/warning/debug
     env: Optional[Mapping[str, str]] = None
-    release: Optional[Callable[[int, int], Any]] = None   # (now_ts, last_ts): give the slot back on a late refusal
+    release: Optional[Callable[[int, int], Any]] = None   # (now_ts, last_ts) -> True iff restored AND committed
     clock: Callable[[], float] = time.time           # the FRESH clock used for the final admission check
 
 
@@ -190,18 +233,31 @@ def run(deps: Deps, now_ts: int) -> dict:
                 "Weekly retrain: every watchlist symbol has a loadable model and none is near the "
                 "14-day expiry — skipping so model_sha256 stays stable for skill evidence")
             return {"status": "nothing_due"}
-        # ---- final fresh check: selection and the claim may have taken a long time. NO blocking call below.
-        late = admission(deps.clock(), env)
-        if not late.allowed:
+        # ---- final fresh check: selection and the claim may have taken a long time. ONE clock reading, then
+        # pure checks only; NO blocking call and no log between it and the trainer.
+        late_ts: Optional[float] = None
+        refusal: Optional[str]
+        try:
+            late_ts = float(deps.clock())
+        except Exception:  # noqa: BLE001 - an unreadable clock is uncertain ownership
+            late_ts = None
+        if late_ts is None or (late_ts - late_ts) != 0:          # None, NaN or infinite
+            refusal, late_mode = "clock_uncertain", mode(env)
+        else:
+            refusal = dispatch_refusal(now_ts, late_ts, min_interval_s, env)
+            late_mode = admission(late_ts, env).mode
+        if refusal is not None:
             released = False
             if deps.release is not None:
                 try:
-                    deps.release(now_ts, last_ts)
-                    released = True
+                    released = deps.release(now_ts, last_ts) is True    # only an explicit "restored + committed"
                 except Exception:  # noqa: BLE001 - the slot stays used: conservative
-                    pass
-            deps.log.warning("Weekly retrain not started: window closed during selection (%s)", late.reason)
-            return {"status": "outside_window_at_dispatch", "mode": late.mode, "claim_released": released}
+                    released = False
+            why = {"outside_window_at_dispatch": "window closed during selection",
+                   "claim_expired_at_dispatch": "claim expired or belongs to another window",
+                   "clock_uncertain": "clock unreadable"}.get(refusal, refusal)
+            deps.log.warning("Weekly retrain not started: %s (claim released: %s)", why, released)
+            return {"status": refusal, "mode": late_mode, "claim_released": released}
         trained, ok, raised, err = None, False, False, ""
         try:
             _, ratio, ok = deps.train(syms)

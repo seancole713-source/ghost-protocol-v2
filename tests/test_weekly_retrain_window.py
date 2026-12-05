@@ -123,6 +123,7 @@ class World:
         self.trained_calls, self.reads, self.claims, self.purges = [], 0, [], 0
         self.attempted_claims = []
         self.lock = threading.Lock()
+        self.now = None                        # the fresh clock; None = the default Saturday
 
     def deps(self, env=None, log=None):
         w = self
@@ -148,7 +149,7 @@ class World:
             return "purged"
         return WR.Deps(lock=w.lock, read_last_ts=read, claim=claim, models_needing=lambda: list(w.syms),
                        train=train, purge=purge, log=log or Log(), env=env if env is not None else {},
-                       clock=lambda: SAT)
+                       clock=lambda: SAT if w.now is None else w.now)
 
 
 def ok_all(s):                         # ratio such that round(ratio*len) == len  -> every symbol trained
@@ -225,6 +226,7 @@ def test_26_weeks_of_hourly_polls_across_both_dst_changes_start_only_in_the_wind
     for h in range(26 * 7 * 24):
         t = start + h * 3600
         before = len(w.trained_calls)
+        w.now = t                                  # the clock follows the poll (no time passes in this world)
         WR.run(w.deps(), t)
         if len(w.trained_calls) > before:
             starts.append(t)

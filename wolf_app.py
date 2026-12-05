@@ -1359,13 +1359,22 @@ def _model_fleet_coverage() -> dict:
     mean of 19.3, and 153 of 207 lanes clear 10. The evidence was never thin;
     it was being shredded into 3,252 buckets holding ~1 outcome each.
     """
-    out = {"loadable_symbols": set(), "loadable_models": 0,
-           "expiring_symbols": set(), "checked": 0}
     try:
         from core.signal_engine import get_model_status
         stored = (get_model_status() or {}).get("stored_symbols") or {}
     except Exception:
-        return out
+        return _empty_fleet_coverage()
+    return _fleet_coverage_from_stored(stored)
+
+
+def _empty_fleet_coverage() -> dict:
+    return {"loadable_symbols": set(), "loadable_models": 0,
+            "expiring_symbols": set(), "checked": 0}
+
+
+def _fleet_coverage_from_stored(stored: dict) -> dict:
+    """The pure reduction of get_model_status()["stored_symbols"] used by every retrain job."""
+    out = _empty_fleet_coverage()
     refresh_within = _model_refresh_within_days()
     for key, meta in stored.items():
         if not isinstance(meta, dict):
@@ -1401,6 +1410,40 @@ def _watchlist_missing_symbol_pairs() -> list:
         return []
 
 
+# get_model_status() returns exactly this (no "stored_symbols") when ghost_v3_model holds no model rows --
+# a SUCCESSFUL empty inventory. Its database-failure result has the same {"trained": False, "reason": ...}
+# shape with the error text instead, so the reason is the only discriminator (pinned by a test against the
+# real get_model_status).
+_NO_STORED_MODELS_REASON = "No models — run /api/v3/train"
+
+
+def _stored_inventory_strict() -> dict:
+    """get_model_status()["stored_symbols"], accepted ONLY if the status call succeeded and is shaped like an
+    inventory: a stored_symbols mapping of mapping entries (possibly empty), or the exact empty-store result.
+    A raising call, its error-shaped result, None/{}/non-mappings and malformed entries all RAISE -- "cannot
+    tell what is stored" must never read as "every model is missing" on the path that starts training."""
+    from core.signal_engine import get_model_status
+    status = get_model_status()                      # a raise propagates
+    if not isinstance(status, dict):
+        raise RuntimeError("model status unreadable: not a mapping")
+    if "stored_symbols" in status:
+        stored = status["stored_symbols"]
+        if not isinstance(stored, dict) or not all(isinstance(v, dict) for v in stored.values()):
+            raise RuntimeError("model status unreadable: malformed stored_symbols")
+        return stored
+    if (status.get("trained") is False and status.get("reason") == _NO_STORED_MODELS_REASON
+            and not status.get("models_stored")):
+        return {}                                    # successful, genuinely empty: everything is missing
+    raise RuntimeError("model status unreadable: error or unexpected result")
+
+
+def _due_pairs(expected: list, cov: dict) -> list:
+    due = cov["expiring_symbols"]
+    loadable = cov["loadable_symbols"]
+    return [(sym, atype) for sym, atype in expected
+            if sym not in loadable or sym in due]
+
+
 def _models_needing_retrain_strict() -> list:
     """Symbols with no loadable model, or one close enough to the 14-day serve
     expiry that it must be refreshed before it stops loading.
@@ -1409,21 +1452,21 @@ def _models_needing_retrain_strict() -> list:
     the proven-skill gate's forward-evidence count to zero. A model that still
     loads and is not near expiry is left alone so its evidence can accumulate.
 
-    RAISES if the inventory cannot be built, so a caller that must not mistake
-    "cannot tell" for "nothing is due" (the weekly job) can tell the two apart.
+    RAISES if the inventory cannot be built OR the model status is unreadable
+    (it raised, or returned its error-shaped result), so the weekly job, which
+    must not mistake "cannot tell" for "everything is missing" or "nothing is
+    due", can tell them apart. A successful empty store is still eligible.
     """
     expected = _build_train_symbol_list()
-    cov = _model_fleet_coverage()
-    due = cov["expiring_symbols"]
-    loadable = cov["loadable_symbols"]
-    return [(sym, atype) for sym, atype in expected
-            if sym not in loadable or sym in due]
+    return _due_pairs(expected, _fleet_coverage_from_stored(_stored_inventory_strict()))
 
 
 def _models_needing_retrain() -> list:
-    """Lenient form (coverage maintenance and other callers): [] when the inventory fails."""
+    """Lenient form (coverage maintenance and other callers): unchanged contract. A status read that
+    fails degrades to "all missing" (the documented coverage policy); only a failing watchlist read
+    gives []."""
     try:
-        return _models_needing_retrain_strict()
+        return _due_pairs(_build_train_symbol_list(), _model_fleet_coverage())
     except Exception:
         return []
 
@@ -2601,8 +2644,9 @@ async def lifespan(app: FastAPI):
                     return _wr.cas_claim(_wcur2, now_ts, min_interval_s)
 
             def _release(now_ts, last_ts):
-                with db_conn() as _wc3:
-                    _wr.cas_release(_wc3.cursor(), now_ts, last_ts)
+                # True only if the matching row was restored AND the transaction committed (db_conn commits
+                # on exit; a failed commit raises -> reported as not released)
+                return _wr.release_claim(db_conn, now_ts, last_ts)
 
             def _purge():
                 return "legacy=%s v3=%s" % (_auto_purge_bad_models(), _purge_v3_stale_or_weak())

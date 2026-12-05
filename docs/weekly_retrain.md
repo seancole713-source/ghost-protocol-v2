@@ -19,6 +19,20 @@ trainer. A pass admitted at 11:59:59 Sunday that reaches the trainer at/after no
 Unreadable cooldown, failed inventory (never "nothing due"), or an unconfirmed claim fail closed before training.
 The claim is one atomic compare-and-set on the existing `ghost_state` table, so two replicas cannot both start.
 
+**Inventory.** The weekly path reads the model status strictly: a raising `get_model_status`, its error-shaped result
+(`{"trained": false, "reason": <error>}`), `None`/`{}`/non-mappings or malformed `stored_symbols` fail the pass as
+`inventory_failed` **before** the claim (the week is not used up). A successful but empty store (`stored_symbols`
+empty, or the exact "No models" result) is still eligible for the whole watchlist. `coverage_maintenance` and the
+other callers keep the lenient read (a failed status read still means "all missing" there).
+
+**Claim expiry and window ownership.** A claim belongs to the poll that took it. After all blocking work the final
+check reads the clock once and refuses (`claim_expired_at_dispatch`) when, in `window` mode, the clock is in a
+different weekend window than the poll, or, in any mode including `anytime`, when `now - poll >= cooldown` (from then
+on another replica may legitimately win the compare-and-set). An unreadable/non-finite clock refuses as
+`clock_uncertain`. Every refusal hands the claim back; `claim_released` is `true` only if the row that still held this
+claim was restored **and** the transaction committed (a row another worker now owns is never touched and reports
+`false`).
+
 **Outcome truth.** Counts are real direction models (`train_and_validate` attempts 2 per symbol). `complete` only when
 every attempted model trained; any other positive count (1/4, 3/4) is `PARTIAL` (a warning); zero, a raise or an
 impossible result is `FAILED`, logs `Weekly retrain FAILED`, still runs the existing purge, then raises `RetrainFailed`

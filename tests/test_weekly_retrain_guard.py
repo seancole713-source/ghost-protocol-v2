@@ -101,7 +101,9 @@ class Rig:
                 raise OSError("db")
             if r.last == now:
                 r.last = last
-            r.released.append((now, last))
+                r.released.append((now, last))
+                return True                   # matching row restored (and committed)
+            return False
 
         def train(s):
             r.events.append("train")
@@ -325,7 +327,7 @@ def test_the_weekly_wrapper_uses_the_strict_inventory_and_the_atomic_claim():
     a = src.index("def _weekly_retrain")
     body = src[a:src.index("# POLL hourly; the CADENCE", a)]
     assert "models_needing=_models_needing_retrain_strict" in body
-    assert "_wr.cas_claim(" in body and "_wr.cas_release(" in body and "clock=time.time" in body
+    assert "_wr.cas_claim(" in body and "_wr.release_claim(db_conn" in body and "clock=time.time" in body
     assert "INSERT INTO ghost_state" not in body                       # the SQL lives, once, in the tested module
 
 
