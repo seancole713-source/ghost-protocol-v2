@@ -262,6 +262,8 @@ def _build_symbol_universe_payload() -> dict:
     """Consolidated symbol layers: code watchlist, env scan set, portfolio, models, picks."""
     from config.symbols import OFFICIAL_WATCHLIST, watchlist_symbol_pairs
 
+    from core.portfolio_routes import _is_ghost_symbol
+
     now_ts = int(time.time())
     official = list(OFFICIAL_WATCHLIST)
     official_set = set(official)
@@ -286,6 +288,7 @@ def _build_symbol_universe_payload() -> dict:
                 "notes": r[3] or "",
             }
             for r in cur.fetchall()
+            if not _is_ghost_symbol(r[0])
         ]
         cur.execute(
             "SELECT key, updated_at FROM ghost_v3_model WHERE key LIKE 'meta_%' ORDER BY key"
