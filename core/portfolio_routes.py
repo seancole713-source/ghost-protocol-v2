@@ -356,6 +356,8 @@ def auto_refresh_portfolio_prices():
             positions = cur.fetchall()
         updated = 0
         for pid, symbol, asset_type in positions:
+            if _is_ghost_symbol(symbol):
+                continue  # Retained test rows must not trigger quotes or writes.
             if (asset_type or "stock").lower() != "stock":
                 continue  # WOLF-only: only refresh stocks; ignore non-stock rows
             try:
