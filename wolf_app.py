@@ -1478,6 +1478,13 @@ def _startup_auto_train_enabled() -> bool:
     )
 
 
+def _leader_startup_cleanup_enabled() -> bool:
+    """Require an explicit opt-in for deletion or expiry on leadership startup."""
+    return os.getenv("GHOST_LEADER_STARTUP_CLEANUP_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 def _coverage_maintenance_schedule() -> tuple[int, int]:
     """Return the coverage interval and a timeout long enough for a fleet run."""
     interval_s = max(900, int(os.getenv("COVERAGE_CHECK_INTERVAL_SEC", "3600")))
@@ -1709,7 +1716,7 @@ async def lifespan(app: FastAPI):
     except Exception as _nte:
         LOGGER.warning("News tables init failed: " + str(_nte)[:80])
     # U25: the boot model purges and the ghost-portfolio purge DELETE rows, so
-    # they run in _start_leader_runtime (_leader_boot_maintenance), never on a
+    # they require explicit opt-in in _start_leader_runtime, never on a
     # booting follower that overlaps the old leader during a rolling deploy.
 
     # F31: the boot-time morning-card "self-heal" that lived here ran only when
@@ -1739,21 +1746,22 @@ async def lifespan(app: FastAPI):
         import asyncio as _lr_aio
 
         _leader_watch_task = _lr_aio.get_running_loop().create_task(watch_leadership())
-        try:
-            await _lr_aio.get_running_loop().run_in_executor(None, _leader_boot_maintenance)
-        except Exception as _lbm:
-            LOGGER.warning("Leader boot maintenance failed: %s", str(_lbm)[:120])
-        # Ledger write moved off the boot path (was before any leader check):
-        # only the elected leader expires active picks whose model is gone.
-        try:
-            expired_orphans = _expire_open_picks_without_v3_model()
-            if expired_orphans:
-                LOGGER.info(
-                    "Leader pick cleanup: expired %s active picks with no model",
-                    expired_orphans,
-                )
-        except Exception as _eoe:
-            LOGGER.warning("Leader pick cleanup failed: %s", str(_eoe)[:120])
+        if _leader_startup_cleanup_enabled():
+            try:
+                await _lr_aio.get_running_loop().run_in_executor(None, _leader_boot_maintenance)
+            except Exception as _lbm:
+                LOGGER.warning("Leader boot maintenance failed: %s", str(_lbm)[:120])
+            # Ledger write moved off the boot path (was before any leader check):
+            # only the elected leader expires active picks whose model is gone.
+            try:
+                expired_orphans = _expire_open_picks_without_v3_model()
+                if expired_orphans:
+                    LOGGER.info(
+                        "Leader pick cleanup: expired %s active picks with no model",
+                        expired_orphans,
+                    )
+            except Exception as _eoe:
+                LOGGER.warning("Leader pick cleanup failed: %s", str(_eoe)[:120])
         # F31: fixed ET wall-clock schedule (core.morning_card_schedule), not
         # "24 h after boot". A short tick + the persisted send record make it
         # fire once per day in the window, and the first tick ~30 s after this
@@ -2721,21 +2729,23 @@ async def lifespan(app: FastAPI):
                         accuracy=f"{(acc or 0):.4f}", passed=str(bool(passed)).lower(),
                         finished_at=int(time.time()), error="",
                     )
-                    try:
-                        purged = _auto_purge_bad_models()
-                        pv = _purge_v3_stale_or_weak()
-                        LOGGER.info(f"Startup purge: legacy={purged} v3={pv}")
-                    except Exception as _spe:
-                        LOGGER.warning("Startup purge failed: "+str(_spe)[:60])
+                    if _leader_startup_cleanup_enabled():
+                        try:
+                            purged = _auto_purge_bad_models()
+                            pv = _purge_v3_stale_or_weak()
+                            LOGGER.info(f"Startup purge: legacy={purged} v3={pv}")
+                        except Exception as _spe:
+                            LOGGER.warning("Startup purge failed: "+str(_spe)[:60])
                 else:
                     LOGGER.info("v3 TP/SL model loaded from DB — ready")
-                    try:
-                        purged = _auto_purge_bad_models()
-                        pv = _purge_v3_stale_or_weak()
-                        if purged or pv:
-                            LOGGER.info(f"Startup cleanup: legacy={purged} v3={pv}")
-                    except Exception:
-                        pass
+                    if _leader_startup_cleanup_enabled():
+                        try:
+                            purged = _auto_purge_bad_models()
+                            pv = _purge_v3_stale_or_weak()
+                            if purged or pv:
+                                LOGGER.info(f"Startup cleanup: legacy={purged} v3={pv}")
+                        except Exception:
+                            pass
                     missing = _watchlist_missing_symbol_pairs()
                     if missing and _RETRAIN_JOB_LOCK.acquire(blocking=False):
                         _lock_acquired = True
@@ -2758,13 +2768,14 @@ async def lifespan(app: FastAPI):
                             accuracy=f"{(acc or 0):.4f}", passed=str(bool(passed)).lower(),
                             finished_at=int(time.time()), error="",
                         )
-                        try:
-                            purged = _auto_purge_bad_models()
-                            pv = _purge_v3_stale_or_weak()
-                            if purged or pv:
-                                LOGGER.info(f"Post-startup-missing purge: legacy={purged} v3={pv}")
-                        except Exception:
-                            pass
+                        if _leader_startup_cleanup_enabled():
+                            try:
+                                purged = _auto_purge_bad_models()
+                                pv = _purge_v3_stale_or_weak()
+                                if purged or pv:
+                                    LOGGER.info(f"Post-startup-missing purge: legacy={purged} v3={pv}")
+                            except Exception:
+                                pass
             except Exception as _te:
                 LOGGER.warning("Startup training failed: " + str(_te))
                 try:
