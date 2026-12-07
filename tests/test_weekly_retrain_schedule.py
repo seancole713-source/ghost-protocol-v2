@@ -18,8 +18,12 @@ gate decide.
 """
 from __future__ import annotations
 
+import asyncio
 import re
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import core.scheduler as sched
 
@@ -47,7 +51,29 @@ def test_register_resets_the_next_run_to_a_full_interval(monkeypatch):
     sched._tasks.pop("probe", None)
 
 
-def test_next_run_at_is_not_persisted():
+async def _probe_deadlines(boot):
+    """Run in a fresh interpreter with a synthetic clock and one harmless job."""
+    now = boot
+    sched.time = SimpleNamespace(time=lambda: now)
+    ran = asyncio.Event()
+
+    async def job():
+        ran.set()
+
+    sched.register("weekly_retrain", job, interval_s=3600)
+    task = sched._tasks["weekly_retrain"]
+    registered = task.next_run_at
+    now += 3607  # The dispatch tick arrives seven seconds after the deadline.
+    sched.start()
+    try:
+        await asyncio.wait_for(ran.wait(), timeout=2)
+    finally:
+        sched.stop()
+        await sched.wait_stopped()
+    return registered, task.next_run_at
+
+
+def test_next_run_at_is_not_persisted(tmp_path):
     """Nothing writes next_run_at anywhere durable, so a restart always
     restarts the clock. That is the whole reason a 7-day interval was
     unreachable, so if the scheduler ever gains persistence this analysis
@@ -57,10 +83,22 @@ def test_next_run_at_is_not_persisted():
     for token in ("ghost_state", "INSERT INTO", "pickle", "json.dump", "shelve"):
         assert token not in src, f"scheduler now persists state via {token}"
 
-    # Every assignment is from the in-process clock, never a stored value.
-    for assignment in re.findall(r"next_run_at\s*=\s*(.+)", src):
-        assert ("time.time()" in assignment or "now" in assignment
-                or "field(" in assignment), assignment
+    # Reuse the job name and working directory. Only the process and clock
+    # change, so persisted state would be available to the second registration.
+    probe = (
+        "import asyncio, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from tests.test_weekly_retrain_schedule import _probe_deadlines\n"
+        "print(*asyncio.run(_probe_deadlines(int(sys.argv[2]))))"
+    )
+    for boot in (10_000, 30_000):
+        output = subprocess.check_output(
+            [sys.executable, "-I", "-B", "-S", "-c", probe, str(ROOT), str(boot)],
+            cwd=tmp_path, env={}, text=True, timeout=10,
+        )
+        registered, dispatched = map(float, output.split())
+        assert registered == boot + 3600
+        assert dispatched == boot + 3607 + 3600
 
 
 # ------------------------------------------------------ the registration --
