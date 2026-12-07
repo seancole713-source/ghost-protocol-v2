@@ -21,6 +21,7 @@ import asyncio
 import inspect
 import logging
 import os
+import threading
 from collections.abc import Awaitable, Callable
 from typing import Optional
 
@@ -38,6 +39,7 @@ _leader_without_lock = False
 # Terminal for this serving process. Keep the dedicated session referenced until
 # process exit: monitors and threads outside the scheduler may still be finishing.
 _quiescing = False
+_admission_lock = threading.Lock()
 
 # Bounded connect so a boot during a DB blip cannot hang the lifespan, and TCP
 # keepalives so a silently dropped session is noticed by the liveness check.
@@ -68,7 +70,8 @@ def is_leader() -> bool:
 def close_background_admission() -> None:
     """Close local leader gates before shutdown's first await, retaining any lock."""
     global _quiescing
-    _quiescing = True
+    with _admission_lock:
+        _quiescing = True
 
 
 def try_acquire_leader() -> bool:
@@ -105,8 +108,9 @@ def try_acquire_leader() -> bool:
     _leader_without_lock = False
     if _leader_conn is not None:
         if _connection_alive(_leader_conn):
-            return True
-        _drop_leader_conn("held lock connection is dead")
+            return not _quiescing
+        if not _drop_leader_conn("held lock connection is dead"):
+            return False
     conn: Optional[psycopg2.extensions.connection] = None
     try:
         conn = psycopg2.connect(dsn, **_CONNECT_KWARGS)
@@ -117,6 +121,10 @@ def try_acquire_leader() -> bool:
         cur.close()
         if got and got[0]:
             _leader_conn = conn
+            if _quiescing:
+                # The DB granted an already in-flight request. Retain the
+                # session through teardown without admitting local work.
+                return False
             LOGGER.info("Acquired scheduler leader lock (key=%s)", LEADER_LOCK_KEY)
             return True
         conn.close()
@@ -160,15 +168,21 @@ def _connection_alive(conn) -> bool:
         return False
 
 
-def _drop_leader_conn(reason: str) -> None:
+def _drop_leader_conn(reason: str) -> bool:
     global _leader_conn
-    conn, _leader_conn = _leader_conn, None
+    # A watchdog's failed probe may return after admission closes. Its
+    # session can still hold the lock. Serialize only the detach decision.
+    with _admission_lock:
+        if _quiescing:
+            return False
+        conn, _leader_conn = _leader_conn, None
     LOGGER.critical("Lost scheduler leader lock (%s) — background work paused", reason)
     if conn is not None:
         try:
             conn.close()
         except Exception:
             pass
+    return True
 
 
 def check_leadership() -> str:
@@ -190,8 +204,9 @@ def check_leadership() -> str:
     if _leader_conn is None:
         return "reacquired" if try_acquire_leader() else "follower"
     if _connection_alive(_leader_conn):
-        return "leader"
-    _drop_leader_conn("lock connection dropped")
+        return "follower" if _quiescing else "leader"
+    if not _drop_leader_conn("lock connection dropped"):
+        return "follower"
     if try_acquire_leader():
         LOGGER.warning("Re-acquired scheduler leader lock after connection drop")
         return "reacquired"

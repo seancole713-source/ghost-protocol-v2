@@ -96,6 +96,47 @@ def test_stop_before_queued_runner_starts(monkeypatch):
     assert calls == []
 
 
+def test_job_stays_due_if_leadership_changes_before_its_first_turn(monkeypatch):
+    monkeypatch.setattr(scheduler, "_tasks", {})
+    leader = True
+    monkeypatch.setattr(scheduler, "_dispatch_gate", lambda: leader)
+    real_sleep = asyncio.sleep
+
+    async def exercise():
+        nonlocal leader
+        ticks = asyncio.Queue()
+        ran = asyncio.Event()
+
+        async def next_tick(_delay):
+            await ticks.get()
+
+        async def job():
+            ran.set()
+
+        monkeypatch.setattr(scheduler.asyncio, "sleep", next_tick)
+        scheduler.register("due", job, 3600, initial_delay_s=0)
+        task = scheduler._tasks["due"]
+        due = task.next_run_at
+        scheduler.start()
+        try:
+            await real_sleep(0)
+            queued, = scheduler._dispatched
+            leader = False
+            await queued
+            assert not ran.is_set()
+            assert task.next_run_at == due
+            leader = True
+            ticks.put_nowait(None)
+            await asyncio.wait_for(ran.wait(), 5)
+        finally:
+            scheduler.stop()
+            await scheduler.wait_stopped()
+        assert task.run_count == 1
+        assert task.next_run_at > due
+
+    asyncio.run(exercise())
+
+
 def test_drain_survives_cancelled_waiter_and_wrapper(monkeypatch):
     monkeypatch.setattr(scheduler, "_tasks", {})
     monkeypatch.setattr(scheduler, "_dispatch_gate", None)

@@ -9,6 +9,7 @@ retrying leadership, and the leader re-checks its lock session periodically.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import threading
 from pathlib import Path
 
@@ -345,6 +346,61 @@ def test_shutdown_retains_session_and_disallows_election(monkeypatch):
     assert ll.check_leadership() == "follower"
     assert not conn.closed
     assert len(connect.calls) == 1
+
+
+@pytest.mark.parametrize(("entry", "closed_result"), [
+    ("try_acquire_leader", False), ("check_leadership", "follower"),
+])
+@pytest.mark.parametrize("alive", [True, False])
+def test_quiesce_during_liveness_probe_preserves_held_session(monkeypatch, entry, closed_result, alive):
+    conn = _FakeConn(True)
+    connect = _connect_returning(conn)
+    monkeypatch.setattr(ll.psycopg2, "connect", connect)
+    assert ll.try_acquire_leader()
+    entered = threading.Event()
+    resume = threading.Event()
+
+    def delayed_probe(held):
+        assert held is conn
+        entered.set()
+        assert resume.wait(5)
+        return alive
+
+    monkeypatch.setattr(ll, "_connection_alive", delayed_probe)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(getattr(ll, entry))
+        try:
+            assert entered.wait(5)
+            ll.close_background_admission()
+        finally:
+            resume.set()
+        assert result.result(5) == closed_result
+    assert not ll.is_leader()
+    assert ll._leader_conn is conn and not conn.closed
+    assert len(connect.calls) == 1
+
+
+def test_late_successful_election_retains_lock_without_admission(monkeypatch):
+    conn = _FakeConn(True)
+    entered = threading.Event()
+    resume = threading.Event()
+
+    def delayed_connect(*args, **kwargs):
+        entered.set()
+        assert resume.wait(5)
+        return conn
+
+    monkeypatch.setattr(ll.psycopg2, "connect", delayed_connect)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(ll.try_acquire_leader)
+        try:
+            assert entered.wait(5)
+            ll.close_background_admission()
+        finally:
+            resume.set()
+        assert result.result(5) is False
+    assert not ll.is_leader()
+    assert ll._leader_conn is conn and not conn.closed
 
 
 def test_shutdown_while_takeover_election_is_in_executor(monkeypatch):

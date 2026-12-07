@@ -165,15 +165,15 @@ async def _loop():
                         int(now - task.last_run) if task.last_run else None,
                     )
                     continue
-                task.next_run_at = _next_due(task, now)
-                runner = asyncio.create_task(_run_if_open(task))
+                runner = asyncio.create_task(_run_if_open(task, now))
                 _dispatched.add(runner)
                 runner.add_done_callback(_dispatched.discard)
         await asyncio.sleep(10)
 
-async def _run_if_open(task: Task):
+async def _run_if_open(task: Task, tick_time: float):
     # Shutdown or loss of leadership can precede a queued runner's first turn.
     if _running and _gate_open():
+        task.next_run_at = _next_due(task, tick_time)
         await _run_task(task)
 
 async def _run_task(task: Task):
