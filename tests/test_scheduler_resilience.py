@@ -1,5 +1,6 @@
 """Scheduler timeout behavior for non-cancellable synchronous workers."""
 import asyncio
+import threading
 import time
 
 from core import scheduler
@@ -75,3 +76,65 @@ def test_the_edge_tick_is_registered_on_the_clock():
     src = (Path(__file__).resolve().parents[1] / "wolf_app.py").read_text()
     block = src[src.index("scheduler.register(\n            \"edge_shadow\""):][:800]
     assert "align_s=300" in block and "offset_s=5" in block
+
+
+def test_stop_before_queued_runner_starts(monkeypatch):
+    monkeypatch.setattr(scheduler, "_tasks", {})
+    monkeypatch.setattr(scheduler, "_dispatch_gate", None)
+    calls = []
+
+    async def exercise():
+        scheduler.register("queued", lambda: calls.append(1), 3600, initial_delay_s=0)
+        scheduler.start()
+        # The dispatcher has enqueued the runner; its first turn is still pending.
+        await asyncio.sleep(0)
+        assert len(scheduler._dispatched) == 1
+        scheduler.stop()
+        await scheduler.wait_stopped()
+
+    asyncio.run(exercise())
+    assert calls == []
+
+
+def test_drain_survives_cancelled_waiter_and_wrapper(monkeypatch):
+    monkeypatch.setattr(scheduler, "_tasks", {})
+    monkeypatch.setattr(scheduler, "_dispatch_gate", None)
+    finish = threading.Event()
+    effects = []
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def held_writer():
+            loop.call_soon_threadsafe(started.set)
+            assert finish.wait(5)
+            effects.append("finished")
+
+        scheduler.register("held", held_writer, 3600, timeout_s=0, initial_delay_s=0)
+        scheduler.start()
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            scheduler.stop()
+            runner, = scheduler._dispatched
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+            assert scheduler._tasks["held"].running
+            interrupted = asyncio.create_task(scheduler.wait_stopped())
+            await asyncio.sleep(0)
+            assert not interrupted.done()
+            interrupted.cancel()
+            await asyncio.gather(interrupted, return_exceptions=True)
+            retry = asyncio.create_task(scheduler.wait_stopped())
+            await asyncio.sleep(0)
+            assert not retry.done()
+            assert effects == []
+        finally:
+            finish.set()
+            scheduler.stop()
+            await asyncio.wait_for(scheduler.wait_stopped(), 5)
+        await retry
+        assert not scheduler._tasks["held"].running
+
+    asyncio.run(exercise())
+    assert effects == ["finished"]

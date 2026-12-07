@@ -53,6 +53,9 @@ def _next_due(task: "Task", now: float) -> float:
 
 _tasks: Dict[str, Task] = {}
 _running = False
+_dispatcher: Optional[asyncio.Task] = None
+_dispatched: set[asyncio.Task] = set()
+_workers: set[asyncio.Future] = set()
 # Per-tick dispatch gate (leader election): when it returns False the loop keeps
 # ticking but starts no task. None = always dispatch.
 _dispatch_gate: Optional[Callable[[], bool]] = None
@@ -120,12 +123,12 @@ def register(
 
 def start():
     """Start the scheduler loop in a background asyncio task."""
-    global _running
+    global _running, _dispatcher
     if _running:
         LOGGER.warning("Scheduler already running")
         return
     _running = True
-    asyncio.create_task(_loop())
+    _dispatcher = asyncio.create_task(_loop())
     LOGGER.info(f"Scheduler started with {len(_tasks)} tasks")
 
 async def _loop():
@@ -163,8 +166,15 @@ async def _loop():
                     )
                     continue
                 task.next_run_at = _next_due(task, now)
-                asyncio.create_task(_run_task(task))
+                runner = asyncio.create_task(_run_if_open(task))
+                _dispatched.add(runner)
+                runner.add_done_callback(_dispatched.discard)
         await asyncio.sleep(10)
+
+async def _run_if_open(task: Task):
+    # Shutdown or loss of leadership can precede a queued runner's first turn.
+    if _running and _gate_open():
+        await _run_task(task)
 
 async def _run_task(task: Task):
     """Run a single task with timeout, catch errors, update metadata."""
@@ -177,15 +187,18 @@ async def _run_task(task: Task):
             coro = task.fn()
         else:
             executor_future = asyncio.get_running_loop().run_in_executor(None, task.fn)
-            coro = executor_future
+            # Cancelling an asyncio wrapper cannot stop a running thread.
+            # Keep the underlying future observable through shutdown.
+            _workers.add(executor_future)
+            executor_future.add_done_callback(_workers.discard)
+            coro = asyncio.shield(executor_future)
         timeout = task.timeout_s if task.timeout_s and task.timeout_s > 0 else None
         if timeout:
             # A thread-pool future cannot be cancelled once the function has
             # started. Shield it so a timeout remains an alert, while keeping
             # task.running true until the real worker exits. Otherwise the next
             # scheduler tick can overlap a still-running database writer.
-            awaited = coro if is_async else asyncio.shield(coro)
-            await asyncio.wait_for(awaited, timeout=timeout)
+            await asyncio.wait_for(coro, timeout=timeout)
         else:
             await coro
         task.run_count += 1
@@ -198,7 +211,7 @@ async def _run_task(task: Task):
         LOGGER.error(f"Task {task.name} TIMEOUT after {task.timeout_s}s (timeout #{task.timeout_count})")
         if executor_future is not None:
             try:
-                await executor_future
+                await asyncio.shield(executor_future)
                 task.run_count += 1
                 LOGGER.warning(
                     "Task %s completed after timeout; overlap remained blocked",
@@ -214,7 +227,18 @@ async def _run_task(task: Task):
         task.last_error = str(e)[:200]
         LOGGER.error(f"Task {task.name} failed: {e}")
     finally:
-        task.running = False
+        if executor_future is not None and not executor_future.done():
+            # The wrapper was cancelled while its thread kept running.
+            def worker_finished(future):
+                task.running = False
+                if not future.cancelled() and (error := future.exception()) is not None:
+                    task.error_count += 1
+                    task.last_error = str(error)[:200]
+                    LOGGER.error("Detached scheduler worker %s failed: %s", task.name, error)
+
+            executor_future.add_done_callback(worker_finished)
+        else:
+            task.running = False
 
 def status() -> List[dict]:
     """Return status of all tasks for health check."""
@@ -236,6 +260,20 @@ def status() -> List[dict]:
     } for t in _tasks.values()]
 
 def stop():
-    global _running
+    global _running, _dispatcher
     _running = False
-    LOGGER.info("Scheduler stopped")
+    if _dispatcher is not None:
+        if not _dispatcher.done():
+            _dispatcher.cancel()
+        _dispatcher = None
+    LOGGER.info("Scheduler dispatch stopped")
+
+
+async def wait_stopped() -> None:
+    """After stop(), drain admitted scheduler work without cancelling it."""
+    if _running:
+        raise RuntimeError("Stop scheduler dispatch before waiting for jobs")
+    if _dispatched:
+        await asyncio.wait(tuple(_dispatched))
+    if _workers:
+        await asyncio.wait(tuple(_workers))

@@ -2836,6 +2836,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        from core import scheduler
+        from core.leader_lock import close_background_admission
+
+        close_background_admission()
+        scheduler.stop()
         for _bg_task in (_takeover_task, _leader_watch_task):
             if _bg_task is not None and not _bg_task.done():
                 _bg_task.cancel()
@@ -2843,13 +2848,9 @@ async def lifespan(app: FastAPI):
                     await _bg_task
                 except _aio.CancelledError:
                     pass
-        if _leader_runtime_started:
-            from core import scheduler
-
-            scheduler.stop()
-        from core.leader_lock import release_leader
-
-        release_leader()
+        await scheduler.wait_stopped()
+        # Keep the leader session until process exit. Scheduler drain cannot
+        # certify completion of detached monitor, manual, or startup threads.
 
 # Security (audit): /docs (Swagger UI), /redoc, and the OpenAPI schema are
 # disabled unless DOCS_ENABLED is explicitly truthy. When the schema IS exposed,

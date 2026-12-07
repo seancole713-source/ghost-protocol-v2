@@ -9,6 +9,7 @@ retrying leadership, and the leader re-checks its lock session periodically.
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,7 @@ def _connect_returning(*conns):
 
 @pytest.fixture(autouse=True)
 def _lock_env(monkeypatch):
+    monkeypatch.setattr(ll, "_quiescing", False, raising=False)
     monkeypatch.setenv("DATABASE_URL", "postgresql://x")
     monkeypatch.setenv("SCHEDULER_LEADER_LOCK", "1")
     ll.release_leader()
@@ -293,9 +295,9 @@ def test_scheduler_dispatch_gate_blocks_jobs_when_not_leader(monkeypatch):
         ticks["n"] += 1
         if ticks["n"] == 2:
             leader["on"] = True
+        await real_sleep(0)  # let runners from this dispatch tick enter
         if ticks["n"] >= 3:
             sch._running = False
-        await real_sleep(0)
 
     async def run():
         await sch._loop()
@@ -330,3 +332,108 @@ def test_lifespan_gates_scheduler_and_watches_leadership():
     for mod in ("wolf_monitor.py", "squeeze_monitor.py"):
         text = (root / "core" / mod).read_text(encoding="utf-8")
         assert "if not is_leader():" in text, mod
+
+
+def test_shutdown_retains_session_and_disallows_election(monkeypatch):
+    conn = _FakeConn(True)
+    connect = _connect_returning(conn)
+    monkeypatch.setattr(ll.psycopg2, "connect", connect)
+    assert ll.try_acquire_leader()
+    ll.close_background_admission()
+    assert not ll.is_leader()
+    assert not ll.try_acquire_leader()
+    assert ll.check_leadership() == "follower"
+    assert not conn.closed
+    assert len(connect.calls) == 1
+
+
+def test_shutdown_while_takeover_election_is_in_executor(monkeypatch):
+    entered = threading.Event()
+    finish = threading.Event()
+    starts = []
+
+    def election():
+        entered.set()
+        assert finish.wait(5)
+        return True
+
+    monkeypatch.setattr(ll, "try_acquire_leader", election)
+
+    async def run():
+        pending = asyncio.create_task(ll.wait_for_leadership(lambda: starts.append(1), retry_s=0))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            ll.close_background_admission()
+        finally:
+            finish.set()
+        await asyncio.wait_for(pending, 5)
+
+    asyncio.run(run())
+    assert starts == []
+
+
+def test_app_lifespan_drains_held_writer_and_keeps_its_session(monkeypatch):
+    """Use the web app's real lifespan and scheduler, with fake boot I/O and takeover."""
+    import sys
+    from types import SimpleNamespace
+
+    import wolf_app
+    from core import scheduler
+
+    conn = _FakeConn(True)
+    finish = threading.Event()
+    effects = []
+    monkeypatch.setenv("GHOST_TEST_MODE", "0")
+    monkeypatch.setattr(wolf_app, "init_db", lambda: None)
+    monkeypatch.setitem(sys.modules, "core.signal_engine", SimpleNamespace(compact_persisted_training_state=dict))
+    monkeypatch.setitem(sys.modules, "core.news_store", SimpleNamespace(ensure_news_tables=lambda: None))
+    monkeypatch.setattr(ll, "try_acquire_leader", lambda: False)
+    monkeypatch.setattr(scheduler, "_tasks", {})
+    monkeypatch.setattr(scheduler, "_dispatch_gate", ll.is_leader)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        takeover_stopped = asyncio.Event()
+
+        def held_writer():
+            loop.call_soon_threadsafe(started.set)
+            assert finish.wait(5)
+            effects.append("finished")
+
+        async def takeover(_start_real_jobs):
+            # Only the synthetic job runs. Keep the takeover in progress across shutdown.
+            monkeypatch.setattr(ll, "_leader_conn", conn)
+            scheduler.register("held", held_writer, 3600, timeout_s=0.01, initial_delay_s=0)
+            scheduler.start()
+            # Wake the observer after the lifespan has handled this task's
+            # cancellation and reached its drain (or returned prematurely).
+            asyncio.current_task().add_done_callback(lambda _: loop.call_soon(takeover_stopped.set))
+            await asyncio.Future()
+
+        monkeypatch.setattr(ll, "wait_for_leadership", takeover)
+        lifetime = wolf_app.APP.router.lifespan_context(wolf_app.APP)
+        await lifetime.__aenter__()
+        shutdown = None
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            async with asyncio.timeout(5):
+                while not scheduler._tasks["held"].timeout_count:
+                    await asyncio.sleep(0.001)
+            shutdown = asyncio.create_task(lifetime.__aexit__(None, None, None))
+            await asyncio.wait_for(takeover_stopped.wait(), 5)
+            assert not shutdown.done(), f"shutdown completed with {effects=}, session_closed={conn.closed}"
+            assert not scheduler.heartbeat()["dispatching"]
+            assert not ll.is_leader()
+            assert not conn.closed
+            assert effects == []
+        finally:
+            finish.set()
+            if shutdown is None:
+                await lifetime.__aexit__(None, None, None)
+            else:
+                await asyncio.wait_for(shutdown, 5)
+
+    asyncio.run(run())
+    assert effects == ["finished"]
+    assert not conn.closed

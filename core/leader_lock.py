@@ -35,6 +35,9 @@ _leader_conn: Optional[psycopg2.extensions.connection] = None
 # True only when election is deliberately off (SCHEDULER_LEADER_LOCK=0) or there
 # is no database to elect through (local dev). Never set on an election ERROR.
 _leader_without_lock = False
+# Terminal for this serving process. Keep the dedicated session referenced until
+# process exit: monitors and threads outside the scheduler may still be finishing.
+_quiescing = False
 
 # Bounded connect so a boot during a DB blip cannot hang the lifespan, and TCP
 # keepalives so a silently dropped session is noticed by the liveness check.
@@ -59,7 +62,13 @@ def is_leader() -> bool:
     disabled. This is the per-tick gate the scheduler and monitors consult, so
     it must be a cheap in-memory read (no I/O).
     """
-    return _leader_without_lock or _leader_conn is not None
+    return not _quiescing and (_leader_without_lock or _leader_conn is not None)
+
+
+def close_background_admission() -> None:
+    """Close local leader gates before shutdown's first await, retaining any lock."""
+    global _quiescing
+    _quiescing = True
 
 
 def try_acquire_leader() -> bool:
@@ -80,6 +89,8 @@ def try_acquire_leader() -> bool:
     opening a second connection.
     """
     global _leader_conn, _leader_without_lock
+    if _quiescing:
+        return False
     if not leader_lock_enabled():
         LOGGER.info("Leader lock disabled (SCHEDULER_LEADER_LOCK=0) — assuming leader")
         _leader_without_lock = True
@@ -172,6 +183,8 @@ def check_leadership() -> str:
     While not leader, ``is_leader()`` is False so gated work pauses; a later
     call re-acquires when the lock is free again.
     """
+    if _quiescing:
+        return "follower"
     if _leader_without_lock:
         return "leader"
     if _leader_conn is None:
@@ -247,6 +260,8 @@ async def wait_for_leadership(
         except Exception as e:  # try_acquire_leader fails closed; belt and braces
             LOGGER.warning("Leadership retry errored: %s", str(e)[:120])
             continue
+        if _quiescing:
+            return
         if not acquired:
             continue
         LOGGER.info("Acquired scheduler leadership after HTTP-ready handoff")
@@ -257,7 +272,7 @@ async def wait_for_leadership(
 
 
 def release_leader() -> None:
-    """Release the leader lock (closes the dedicated connection)."""
+    """Explicitly release a lock. Serving-process shutdown retains it until exit."""
     global _leader_conn, _leader_without_lock
     _leader_without_lock = False
     if _leader_conn is not None:
