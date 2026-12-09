@@ -262,6 +262,8 @@ def _build_symbol_universe_payload() -> dict:
     """Consolidated symbol layers: code watchlist, env scan set, portfolio, models, picks."""
     from config.symbols import OFFICIAL_WATCHLIST, watchlist_symbol_pairs
 
+    from core.portfolio_routes import _is_ghost_symbol
+
     now_ts = int(time.time())
     official = list(OFFICIAL_WATCHLIST)
     official_set = set(official)
@@ -286,6 +288,7 @@ def _build_symbol_universe_payload() -> dict:
                 "notes": r[3] or "",
             }
             for r in cur.fetchall()
+            if not _is_ghost_symbol(r[0])
         ]
         cur.execute(
             "SELECT key, updated_at FROM ghost_v3_model WHERE key LIKE 'meta_%' ORDER BY key"
@@ -1359,13 +1362,22 @@ def _model_fleet_coverage() -> dict:
     mean of 19.3, and 153 of 207 lanes clear 10. The evidence was never thin;
     it was being shredded into 3,252 buckets holding ~1 outcome each.
     """
-    out = {"loadable_symbols": set(), "loadable_models": 0,
-           "expiring_symbols": set(), "checked": 0}
     try:
         from core.signal_engine import get_model_status
         stored = (get_model_status() or {}).get("stored_symbols") or {}
     except Exception:
-        return out
+        return _empty_fleet_coverage()
+    return _fleet_coverage_from_stored(stored)
+
+
+def _empty_fleet_coverage() -> dict:
+    return {"loadable_symbols": set(), "loadable_models": 0,
+            "expiring_symbols": set(), "checked": 0}
+
+
+def _fleet_coverage_from_stored(stored: dict) -> dict:
+    """The pure reduction of get_model_status()["stored_symbols"] used by every retrain job."""
+    out = _empty_fleet_coverage()
     refresh_within = _model_refresh_within_days()
     for key, meta in stored.items():
         if not isinstance(meta, dict):
@@ -1401,21 +1413,63 @@ def _watchlist_missing_symbol_pairs() -> list:
         return []
 
 
-def _models_needing_retrain() -> list:
+# get_model_status() returns exactly this (no "stored_symbols") when ghost_v3_model holds no model rows --
+# a SUCCESSFUL empty inventory. Its database-failure result has the same {"trained": False, "reason": ...}
+# shape with the error text instead, so the reason is the only discriminator (pinned by a test against the
+# real get_model_status).
+_NO_STORED_MODELS_REASON = "No models — run /api/v3/train"
+
+
+def _stored_inventory_strict() -> dict:
+    """get_model_status()["stored_symbols"], accepted ONLY if the status call succeeded and is shaped like an
+    inventory: a stored_symbols mapping of mapping entries (possibly empty), or the exact empty-store result.
+    A raising call, its error-shaped result, None/{}/non-mappings and malformed entries all RAISE -- "cannot
+    tell what is stored" must never read as "every model is missing" on the path that starts training."""
+    from core.signal_engine import get_model_status
+    status = get_model_status()                      # a raise propagates
+    if not isinstance(status, dict):
+        raise RuntimeError("model status unreadable: not a mapping")
+    if "stored_symbols" in status:
+        stored = status["stored_symbols"]
+        if not isinstance(stored, dict) or not all(isinstance(v, dict) for v in stored.values()):
+            raise RuntimeError("model status unreadable: malformed stored_symbols")
+        return stored
+    if (status.get("trained") is False and status.get("reason") == _NO_STORED_MODELS_REASON
+            and not status.get("models_stored")):
+        return {}                                    # successful, genuinely empty: everything is missing
+    raise RuntimeError("model status unreadable: error or unexpected result")
+
+
+def _due_pairs(expected: list, cov: dict) -> list:
+    due = cov["expiring_symbols"]
+    loadable = cov["loadable_symbols"]
+    return [(sym, atype) for sym, atype in expected
+            if sym not in loadable or sym in due]
+
+
+def _models_needing_retrain_strict() -> list:
     """Symbols with no loadable model, or one close enough to the 14-day serve
     expiry that it must be refreshed before it stops loading.
 
     Retraining anything else is not free: it rewrites model_sha256 and resets
     the proven-skill gate's forward-evidence count to zero. A model that still
     loads and is not near expiry is left alone so its evidence can accumulate.
+
+    RAISES if the inventory cannot be built OR the model status is unreadable
+    (it raised, or returned its error-shaped result), so the weekly job, which
+    must not mistake "cannot tell" for "everything is missing" or "nothing is
+    due", can tell them apart. A successful empty store is still eligible.
     """
+    expected = _build_train_symbol_list()
+    return _due_pairs(expected, _fleet_coverage_from_stored(_stored_inventory_strict()))
+
+
+def _models_needing_retrain() -> list:
+    """Lenient form (coverage maintenance and other callers): unchanged contract. A status read that
+    fails degrades to "all missing" (the documented coverage policy); only a failing watchlist read
+    gives []."""
     try:
-        expected = _build_train_symbol_list()
-        cov = _model_fleet_coverage()
-        due = cov["expiring_symbols"]
-        loadable = cov["loadable_symbols"]
-        return [(sym, atype) for sym, atype in expected
-                if sym not in loadable or sym in due]
+        return _due_pairs(_build_train_symbol_list(), _model_fleet_coverage())
     except Exception:
         return []
 
@@ -1423,6 +1477,13 @@ def _models_needing_retrain() -> list:
 def _startup_auto_train_enabled() -> bool:
     """Require an explicit opt-in before training the fleet during web startup."""
     return os.getenv("V3_STARTUP_AUTO_TRAIN_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _leader_startup_cleanup_enabled() -> bool:
+    """Require an explicit opt-in for deletion or expiry on leadership startup."""
+    return os.getenv("GHOST_LEADER_STARTUP_CLEANUP_ENABLED", "0").strip().lower() in (
         "1", "true", "yes", "on",
     )
 
@@ -1658,7 +1719,7 @@ async def lifespan(app: FastAPI):
     except Exception as _nte:
         LOGGER.warning("News tables init failed: " + str(_nte)[:80])
     # U25: the boot model purges and the ghost-portfolio purge DELETE rows, so
-    # they run in _start_leader_runtime (_leader_boot_maintenance), never on a
+    # they require explicit opt-in in _start_leader_runtime, never on a
     # booting follower that overlaps the old leader during a rolling deploy.
 
     # F31: the boot-time morning-card "self-heal" that lived here ran only when
@@ -1688,21 +1749,22 @@ async def lifespan(app: FastAPI):
         import asyncio as _lr_aio
 
         _leader_watch_task = _lr_aio.get_running_loop().create_task(watch_leadership())
-        try:
-            await _lr_aio.get_running_loop().run_in_executor(None, _leader_boot_maintenance)
-        except Exception as _lbm:
-            LOGGER.warning("Leader boot maintenance failed: %s", str(_lbm)[:120])
-        # Ledger write moved off the boot path (was before any leader check):
-        # only the elected leader expires active picks whose model is gone.
-        try:
-            expired_orphans = _expire_open_picks_without_v3_model()
-            if expired_orphans:
-                LOGGER.info(
-                    "Leader pick cleanup: expired %s active picks with no model",
-                    expired_orphans,
-                )
-        except Exception as _eoe:
-            LOGGER.warning("Leader pick cleanup failed: %s", str(_eoe)[:120])
+        if _leader_startup_cleanup_enabled():
+            try:
+                await _lr_aio.get_running_loop().run_in_executor(None, _leader_boot_maintenance)
+            except Exception as _lbm:
+                LOGGER.warning("Leader boot maintenance failed: %s", str(_lbm)[:120])
+            # Ledger write moved off the boot path (was before any leader check):
+            # only the elected leader expires active picks whose model is gone.
+            try:
+                expired_orphans = _expire_open_picks_without_v3_model()
+                if expired_orphans:
+                    LOGGER.info(
+                        "Leader pick cleanup: expired %s active picks with no model",
+                        expired_orphans,
+                    )
+            except Exception as _eoe:
+                LOGGER.warning("Leader pick cleanup failed: %s", str(_eoe)[:120])
         # F31: fixed ET wall-clock schedule (core.morning_card_schedule), not
         # "24 h after boot". A short tick + the persisted send record make it
         # fire once per day in the window, and the first tick ~30 s after this
@@ -2569,77 +2631,47 @@ async def lifespan(app: FastAPI):
         # Weekly model retrain — keeps models fresh as market conditions change
         from core.signal_engine import train_and_validate as _tv
         def _weekly_retrain():
-            _lock_acquired = False
+            # A12-08: admission window, cadence guard and truthful outcome live in core.weekly_retrain
+            # (WEEKLY_RETRAIN_MODE window|off|anytime; default window = Sat 08:00 - Sun 12:00 ET).
+            # The fleet is still the due list (_models_needing_retrain_strict: raises if it cannot tell),
+            # never the whole fleet (model_sha256 stays stable for skill evidence). State key and cadence
+            # env are unchanged; the claim is an atomic compare-and-set and must be confirmed before training.
+            from core import weekly_retrain as _wr
+
+            def _read_last_ts():
+                with db_conn() as _wc:
+                    _wcur = _wc.cursor()
+                    ensure_ghost_state(_wcur)
+                    _wcur.execute("SELECT val FROM ghost_state WHERE key='last_weekly_retrain_ts'")
+                    _wr_row = _wcur.fetchone()
+                    return int(_wr_row[0]) if _wr_row and _wr_row[0] else 0
+
+            def _claim(now_ts, last_ts, min_interval_s):
+                # one compare-and-set statement on ghost_state: replicas serialise on the row lock, and
+                # db_conn commits on exit (a failed commit raises -> the claim is unconfirmed -> no training)
+                with db_conn() as _wc2:
+                    _wcur2 = _wc2.cursor()
+                    ensure_ghost_state(_wcur2)
+                    return _wr.cas_claim(_wcur2, now_ts, min_interval_s)
+
+            def _release(now_ts, last_ts):
+                # True only if the matching row was restored AND the transaction committed (db_conn commits
+                # on exit; a failed commit raises -> reported as not released)
+                return _wr.release_claim(db_conn, now_ts, last_ts)
+
+            def _purge():
+                return "legacy=%s v3=%s" % (_auto_purge_bad_models(), _purge_v3_stale_or_weak())
+
             try:
-                if not _RETRAIN_JOB_LOCK.acquire(blocking=False):
-                    LOGGER.info("Weekly retrain skipped: retrain lock busy")
-                    return
-                _lock_acquired = True
-                min_interval_s = max(3600, int(os.getenv("WEEKLY_RETRAIN_MIN_INTERVAL_SEC", "604800")))
-                now_ts = int(time.time())
-                last_ts = 0
-                try:
-                    with db_conn() as _wc:
-                        _wcur = _wc.cursor()
-                        ensure_ghost_state(_wcur)
-                        _wcur.execute("SELECT val FROM ghost_state WHERE key='last_weekly_retrain_ts'")
-                        _wr = _wcur.fetchone()
-                        last_ts = int(_wr[0]) if _wr and _wr[0] else 0
-                except Exception as _wse:
-                    LOGGER.warning("Weekly retrain state read failed: %s", str(_wse)[:80])
-                if last_ts and (now_ts - last_ts) < min_interval_s:
-                    LOGGER.info(
-                        "Weekly retrain skipped: last run %ss ago (<%ss)",
-                        now_ts - last_ts, min_interval_s
-                    )
-                    return
-                try:
-                    with db_conn() as _wc2:
-                        _wcur2 = _wc2.cursor()
-                        _wcur2.execute(
-                            "INSERT INTO ghost_state(key,val) VALUES('last_weekly_retrain_ts',%s) "
-                            "ON CONFLICT(key) DO UPDATE SET val=EXCLUDED.val",
-                            (str(now_ts),),
-                        )
-                except Exception as _wse2:
-                    LOGGER.warning("Weekly retrain state write failed: %s", str(_wse2)[:80])
-                # Was _v3_train_collect_symbols() — the entire fleet, every
-                # 7 days. Each pass rewrote every model_sha256, and
-                # proven_skill_gate counts resolved outcomes at the CURRENT
-                # sha, needing 10. Measured live: lanes accrue ~0.64 resolved
-                # outcomes/day, so a 7-day rotation caps a lane at ~4.5 and the
-                # gate could never be satisfied by any model, however good.
-                syms = _models_needing_retrain()
-                if not syms:
-                    LOGGER.info(
-                        "Weekly retrain: every watchlist symbol has a loadable "
-                        "model and none is near the 14-day expiry — skipping so "
-                        "model_sha256 stays stable for skill evidence"
-                    )
-                    return
-                trained, failed = 0, len(syms)
-                try:
-                    # train_and_validate expects one list of (symbol, asset_type), not per-symbol calls
-                    _, acc_ratio, _ok = _tv(syms)
-                    trained = int(round(acc_ratio * len(syms))) if syms else 0
-                    failed = len(syms) - trained
-                except Exception as _e:
-                    LOGGER.warning("Weekly retrain failed: " + str(_e)[:80])
-                LOGGER.info("Weekly retrain complete: " + str(trained) + " trained, " + str(failed) + " failed")
-                try:
-                    purged = _auto_purge_bad_models()
-                    pv = _purge_v3_stale_or_weak()
-                    LOGGER.info("Weekly retrain purge: legacy=%s v3=%s", purged, pv)
-                except Exception as _pe:
-                    LOGGER.warning("Weekly purge failed: "+str(_pe)[:60])
+                return _wr.run(_wr.Deps(
+                    lock=_RETRAIN_JOB_LOCK, read_last_ts=_read_last_ts, claim=_claim,
+                    models_needing=_models_needing_retrain_strict, train=_tv, purge=_purge, log=LOGGER,
+                    release=_release, clock=time.time,
+                ), int(time.time()))
+            except _wr.RetrainFailed:
+                raise                      # let the scheduler record a failed pass as failed
             except Exception as _e:
                 LOGGER.warning("Weekly retrain error: "+str(_e)[:80])
-            finally:
-                if _lock_acquired:
-                    try:
-                        _RETRAIN_JOB_LOCK.release()
-                    except Exception:
-                        pass
         # POLL hourly; the CADENCE is enforced by _weekly_retrain itself against
         # last_weekly_retrain_ts in ghost_state (WEEKLY_RETRAIN_MIN_INTERVAL_SEC,
         # default 604800). Registering at 604800 meant the job could never fire:
@@ -2700,21 +2732,23 @@ async def lifespan(app: FastAPI):
                         accuracy=f"{(acc or 0):.4f}", passed=str(bool(passed)).lower(),
                         finished_at=int(time.time()), error="",
                     )
-                    try:
-                        purged = _auto_purge_bad_models()
-                        pv = _purge_v3_stale_or_weak()
-                        LOGGER.info(f"Startup purge: legacy={purged} v3={pv}")
-                    except Exception as _spe:
-                        LOGGER.warning("Startup purge failed: "+str(_spe)[:60])
+                    if _leader_startup_cleanup_enabled():
+                        try:
+                            purged = _auto_purge_bad_models()
+                            pv = _purge_v3_stale_or_weak()
+                            LOGGER.info(f"Startup purge: legacy={purged} v3={pv}")
+                        except Exception as _spe:
+                            LOGGER.warning("Startup purge failed: "+str(_spe)[:60])
                 else:
                     LOGGER.info("v3 TP/SL model loaded from DB — ready")
-                    try:
-                        purged = _auto_purge_bad_models()
-                        pv = _purge_v3_stale_or_weak()
-                        if purged or pv:
-                            LOGGER.info(f"Startup cleanup: legacy={purged} v3={pv}")
-                    except Exception:
-                        pass
+                    if _leader_startup_cleanup_enabled():
+                        try:
+                            purged = _auto_purge_bad_models()
+                            pv = _purge_v3_stale_or_weak()
+                            if purged or pv:
+                                LOGGER.info(f"Startup cleanup: legacy={purged} v3={pv}")
+                        except Exception:
+                            pass
                     missing = _watchlist_missing_symbol_pairs()
                     if missing and _RETRAIN_JOB_LOCK.acquire(blocking=False):
                         _lock_acquired = True
@@ -2737,13 +2771,14 @@ async def lifespan(app: FastAPI):
                             accuracy=f"{(acc or 0):.4f}", passed=str(bool(passed)).lower(),
                             finished_at=int(time.time()), error="",
                         )
-                        try:
-                            purged = _auto_purge_bad_models()
-                            pv = _purge_v3_stale_or_weak()
-                            if purged or pv:
-                                LOGGER.info(f"Post-startup-missing purge: legacy={purged} v3={pv}")
-                        except Exception:
-                            pass
+                        if _leader_startup_cleanup_enabled():
+                            try:
+                                purged = _auto_purge_bad_models()
+                                pv = _purge_v3_stale_or_weak()
+                                if purged or pv:
+                                    LOGGER.info(f"Post-startup-missing purge: legacy={purged} v3={pv}")
+                            except Exception:
+                                pass
             except Exception as _te:
                 LOGGER.warning("Startup training failed: " + str(_te))
                 try:
@@ -2801,6 +2836,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        from core import scheduler
+        from core.leader_lock import close_background_admission
+
+        close_background_admission()
+        scheduler.stop()
         for _bg_task in (_takeover_task, _leader_watch_task):
             if _bg_task is not None and not _bg_task.done():
                 _bg_task.cancel()
@@ -2808,13 +2848,9 @@ async def lifespan(app: FastAPI):
                     await _bg_task
                 except _aio.CancelledError:
                     pass
-        if _leader_runtime_started:
-            from core import scheduler
-
-            scheduler.stop()
-        from core.leader_lock import release_leader
-
-        release_leader()
+        await scheduler.wait_stopped()
+        # Keep the leader session until process exit. Scheduler drain cannot
+        # certify completion of detached monitor, manual, or startup threads.
 
 # Security (audit): /docs (Swagger UI), /redoc, and the OpenAPI schema are
 # disabled unless DOCS_ENABLED is explicitly truthy. When the schema IS exposed,

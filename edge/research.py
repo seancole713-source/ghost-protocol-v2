@@ -38,6 +38,12 @@ class Citation:
     retrieved_at: int
     quote: str = ""                 # the sentence the claim rests on
     published_at: Optional[int] = None
+    # How `published_at` was derived (A12-27): "explicit_offset" (the provider gave a UTC offset or Z,
+    # so the instant is exact), "naive_unconverted" / "date_only" (no zone given: published_at stays
+    # None and the provider's own string is kept here, never guessed into a zone), "invalid", or
+    # None when the provider gave nothing.
+    published_zone: Optional[str] = None
+    published_raw: Optional[str] = None
 
 
 @dataclass(frozen=True)

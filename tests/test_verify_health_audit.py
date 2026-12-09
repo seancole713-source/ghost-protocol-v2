@@ -53,7 +53,7 @@ def test_blank_cron_secret_is_also_skipped(monkeypatch, capsys):
 
 def test_audit_call_is_read_only(monkeypatch, capsys):
     monkeypatch.setenv("CRON_SECRET", "s")
-    calls = _capture(monkeypatch, payload={"ok": True, "audit": {"status": "PASS", "findings": [
+    calls = _capture(monkeypatch, payload={"ok": True, "audit": {"mode": "passive_read_only", "status": "PASS", "findings": [
         {"status": "PASS", "impact": "critical", "location": "route:/health"},
     ]}})
     assert vha.main() == 0
@@ -68,7 +68,7 @@ def test_audit_call_is_read_only(monkeypatch, capsys):
 
 def test_seeded_critical_finding_turns_gate_red(monkeypatch, capsys):
     monkeypatch.setenv("CRON_SECRET", "s")
-    _capture(monkeypatch, payload={"ok": True, "audit": {"findings": [
+    _capture(monkeypatch, payload={"ok": True, "audit": {"mode": "passive_read_only", "findings": [
         {"status": "PASS", "impact": "low", "location": "a"},
         {"status": "FAIL", "impact": "critical", "location": "runtime:/api/diagnostics.errors",
          "evidence": "x"},
@@ -81,7 +81,7 @@ def test_seeded_critical_finding_turns_gate_red(monkeypatch, capsys):
 
 def test_empty_findings_fail_closed(monkeypatch, capsys):
     monkeypatch.setenv("CRON_SECRET", "s")
-    _capture(monkeypatch, payload={"ok": True, "audit": {"findings": []}})
+    _capture(monkeypatch, payload={"ok": True, "audit": {"mode": "passive_read_only", "findings": []}})
     assert vha.main() == 1
     assert "PASS" not in capsys.readouterr().out
 

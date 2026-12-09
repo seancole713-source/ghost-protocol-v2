@@ -8,11 +8,14 @@ import requests
 
 def main() -> int:
     base = os.getenv("BASE_URL", "https://ghost-protocol-v2-production.up.railway.app").rstrip("/")
+    if base != "https://ghost-protocol-v2-production.up.railway.app":
+        raise RuntimeError("Passive evidence requires the canonical HTTPS origin")
     paths = ("/api/_version", "/api/shadow-stats", "/api/forecasts/research?limit=1")
     results = []
     for path in paths:
-        response = requests.get(base + path, timeout=30)
-        response.raise_for_status()
+        response = requests.get(base + path, timeout=30, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"{path}: expected HTTP 200")
         payload = response.json()
         if payload.get("ok") is False or payload.get("error"):
             raise RuntimeError(f"{path}: unhealthy response")

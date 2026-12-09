@@ -19,7 +19,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -27,7 +27,12 @@ import requests
 AUDIT_QUERY = "auto_fix=false&persist=false"
 
 def _fetch_json(url: str, *, method: str = "GET", headers: Dict[str, str] | None = None) -> Dict[str, Any]:
-    resp = requests.request(method=method, url=url, headers=headers or {}, timeout=30)
+    resp = requests.request(
+        method=method, url=url, headers=headers or {}, timeout=30,
+        allow_redirects=False,
+    )
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError("Unexpected redirect from release evidence endpoint")
     resp.raise_for_status()
     return json.loads(resp.text)
 
@@ -58,7 +63,7 @@ def _is_known(sig: Dict[str, str], baseline: List[Dict[str, str]]) -> bool:
 def _diagnostics_errors(base_url: str) -> Optional[List[Dict[str, str]]]:
     """Diagnostics error signatures, or None when the source is not collectible."""
     try:
-        payload = _fetch_json(f"{base_url}/api/diagnostics")
+        _fetch_json(f"{base_url}/api/diagnostics")
     except requests.HTTPError as exc:
         # /api/diagnostics intentionally returns 404 without the admin cookie so
         # public CI/live gates do not leak internals. Treat auth-gated absence as
@@ -67,14 +72,9 @@ def _diagnostics_errors(base_url: str) -> Optional[List[Dict[str, str]]]:
             print("WARN: /api/diagnostics gated; diagnostics error signatures not collected")
             return None
         raise
-    details = payload.get("details", {})
-    errors = details.get("errors", []) if isinstance(details, dict) else []
-    out: List[Dict[str, str]] = []
-    for item in errors:
-        check = str(item.get("check", "unknown"))
-        detail = _normalize(str(item.get("detail", "")))
-        out.append({"source": "diagnostics", "check": check, "detail": detail})
-    return out
+    # The unauthenticated endpoint must not expose diagnostics payloads;
+    # only the credentialed, passive audit is a valid source of their signals.
+    raise RuntimeError("Unauthenticated diagnostics unexpectedly accessible")
 
 
 def _audit_failures(base_url: str, cron_secret: str) -> Optional[List[Dict[str, str]]]:
@@ -87,6 +87,9 @@ def _audit_failures(base_url: str, cron_secret: str) -> Optional[List[Dict[str, 
     if payload.get("ok") is not True:
         return [{"source": "audit", "check": "audit.endpoint", "detail": _normalize(str(payload))}]
     audit = payload.get("audit", {})
+    if not isinstance(audit, dict) or audit.get("mode") != "passive_read_only":
+        # Non-baselineable: an unknown execution mode is not an error signature.
+        raise RuntimeError("Audit did not attest passive read-only mode")
     findings = audit.get("findings", []) if isinstance(audit, dict) else []
     if not isinstance(findings, list) or not findings:
         # A real audit always lists its PASS records; empty means nothing ran.
@@ -153,9 +156,8 @@ def main() -> int:
         diag = _diagnostics_errors(base_url)
         audit = _audit_failures(base_url, cron_secret)
     except requests.HTTPError as exc:
-        body = (exc.response.text or "").strip()
-        preview = body[:300] if body else "<empty>"
-        print(f"FAIL: endpoint returned HTTP {exc.response.status_code} body={preview}")
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        print(f"FAIL: endpoint returned HTTP {status}")
         return 1
     except Exception as exc:  # pragma: no cover - defensive live gate
         print(f"FAIL: unable to collect error signatures: {type(exc).__name__}")
@@ -167,16 +169,10 @@ def main() -> int:
     covered = audit is not None
     skipped = [name for name, src in (("diagnostics", diag), ("health-audit", audit)) if src is None]
 
-    unknown: List[Tuple[str, str, str]] = []
-    for sig in signatures:
-        if not _is_known(sig, baseline):
-            unknown.append((sig["source"], sig["check"], sig["detail"]))
-
-    if unknown:
-        _print_annotation("error", f"Detected {len(unknown)} new error signatures")
+    unknown_count = sum(not _is_known(sig, baseline) for sig in signatures)
+    if unknown_count:
+        _print_annotation("error", f"Detected {unknown_count} new error signatures")
         print("FAIL: new error signatures detected")
-        for source, check, detail in unknown:
-            print(f"- [{source}] {check}: {detail}")
         return 1
 
     if not covered:

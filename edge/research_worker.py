@@ -35,7 +35,7 @@ import math
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from edge import research as RS
@@ -363,14 +363,85 @@ def _json(text: Optional[str]) -> Optional[Dict[str, Any]]:
 
 
 def _epoch_to_iso(ts: Optional[int]) -> Optional[str]:
-    return datetime.fromtimestamp(ts, tz=ET).isoformat() if ts else None
+    """An epoch as ISO text, TOTAL: US/Eastern when the instant is representable there, else the same
+    instant in UTC (exact, not a guess), else None. Epoch 0 is a real instant, not "missing". Never raises:
+    a render failure after the paid author call would leave no record and a stranded budget reservation."""
+    if ts is None or isinstance(ts, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=ET).isoformat()
+    except (OverflowError, OSError, ValueError, TypeError):
+        pass
+    try:
+        return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=ts)).isoformat()
+    except (OverflowError, ValueError, TypeError):
+        return None
+
+
+# Require a complete calendar date, separator and clock before assigning an instant.
+_DATE_ONLY = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})")
+_PUBLISHED_CLOCK = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:[.,][0-9]{1,6})?)?"
+    r"(?P<zone>Z|[+-](?P<hour>[0-9]{2})(?::?(?P<minute>[0-9]{2}))?)?"
+)
+_EPOCH_WALL = datetime(1970, 1, 1)
+
+
+def parse_published(value: Any) -> Tuple[Optional[int], Optional[str], Optional[str]]:
+    """(epoch, zone provenance, raw text) for a provider's `published_at` (A12-27). TOTAL: never raises.
+
+    The instant is known only when the provider gave a well-formed explicit UTC offset (or Z). A value with
+    no zone -- a clock time or a bare date -- is NOT read in the server's zone and NOT guessed into
+    US/Eastern: the epoch stays None and the provider's own string is kept. Only JSON strings are
+    accepted: a number, boolean, list or object is "invalid" (an int such as 20261203 is never a date).
+    A malformed offset (minutes >= 60, seconds, out of range) is "invalid", never normalised. Epoch 0
+    (1970-01-01T00:00:00Z) is a valid instant. Independent of the host's TZ."""
+    if value is None:
+        return None, None, None
+    if not isinstance(value, str):
+        return None, "invalid", None
+    try:
+        raw = value.strip()
+        if not raw:
+            return None, None, None
+        if _DATE_ONLY.fullmatch(raw):
+            datetime.fromisoformat(raw)  # Validate day/month without making it an instant.
+            return None, "date_only", raw
+        clock = _PUBLISHED_CLOCK.fullmatch(raw)
+        if not clock:
+            return None, "invalid", raw
+        if clock["hour"] is not None and (int(clock["hour"]) > 23 or int(clock["minute"] or "0") > 59):
+            return None, "invalid", raw
+        dt = datetime.fromisoformat(raw[:-1] + "+00:00" if clock["zone"] == "Z" else raw)
+        offset = dt.utcoffset()
+        if offset is None:
+            return None, "naive_unconverted", raw
+        # Floor fractions without float rounding, even beyond datetime's UTC year range.
+        elapsed = dt.replace(tzinfo=None) - _EPOCH_WALL - offset
+        return elapsed.days * 86400 + elapsed.seconds, "explicit_offset", raw
+    except Exception:  # noqa: BLE001 - overflow / platform limits: unusable, never fatal
+        return None, "invalid", None
 
 
 def _iso_to_epoch(s: Any) -> Optional[int]:
+    return parse_published(s)[0]
+
+
+def published_for_review(cit: "RS.Citation") -> Optional[str]:
+    """What the reviewer is shown for one citation's publication time: the exact instant in ET when the
+    provider gave an offset, else the provider's own words labelled as unzoned, else None."""
     try:
-        return int(datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp())
-    except (TypeError, ValueError):
+        if cit.published_at is not None:
+            return _epoch_to_iso(cit.published_at) or (
+                f"{cit.published_raw} (instant outside the displayable range)" if cit.published_raw else None)
+    except Exception:  # noqa: BLE001 - display only; never fatal after a paid call
         return None
+    if cit.published_zone == "date_only":
+        return f"{cit.published_raw} (date only: no time or zone given)"
+    if cit.published_zone == "naive_unconverted":
+        return f"{cit.published_raw} (no time zone given: not converted)"
+    return None
 
 
 def to_claims(symbol: str, raw: Dict[str, Any], *, made_at: int) -> List[RS.Claim]:
@@ -379,7 +450,7 @@ def to_claims(symbol: str, raw: Dict[str, Any], *, made_at: int) -> List[RS.Clai
         if not isinstance(c, dict):
             continue
         cits = tuple(RS.Citation(str(x.get("url") or ""), made_at - 1, str(x.get("quote") or ""),
-                                 _iso_to_epoch(x.get("published_at")))
+                                 *parse_published(x.get("published_at")))
                      for x in c.get("citations") or [] if isinstance(x, dict))
         val = c.get("value")
         out.append(RS.Claim(symbol=symbol.upper(), kind=str(c.get("kind") or "other"),
@@ -525,7 +596,7 @@ def _research_symbol(client, store, *, symbol: str, day: str, now: int, http=Non
                 budget_left=None if budget_left is None else max(0, budget_left - c1), claims=[
                 {"kind": c.kind, "statement": c.statement,
                  "quotes": [x.quote for x in c.citations], "urls": [x.url for x in c.citations],
-                 "published_at": [_epoch_to_iso(x.published_at) for x in c.citations],
+                 "published_at": [published_for_review(x) for x in c.citations],
                  "unknowns": list(c.unknowns)}
                 for c in claims])
             if review_raw is not None:
