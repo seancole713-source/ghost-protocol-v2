@@ -1437,6 +1437,13 @@ def _leader_startup_cleanup_enabled() -> bool:
     )
 
 
+def _fallback_legacy_auto_retrain_enabled() -> bool:
+    """Legacy scheduled trainers can replace or purge models; hold on fallback."""
+    return os.getenv("GHOST_FALLBACK_LEGACY_AUTO_RETRAIN_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 def _coverage_maintenance_schedule() -> tuple[int, int]:
     """Return the coverage interval and a timeout long enough for a fleet run."""
     interval_s = max(900, int(os.getenv("COVERAGE_CHECK_INTERVAL_SEC", "3600")))
@@ -1454,6 +1461,9 @@ def _coverage_maintenance_job():
     If loaded model count is too low, run a rate-limited retrain pass.
     """
     global _COVERAGE_RETRAIN_RUNNING
+    if not _fallback_legacy_auto_retrain_enabled():
+        LOGGER.info("Coverage maintenance held on fallback")
+        return
     if os.getenv("AUTO_COVERAGE_RETRAIN_ENABLED", "1").strip() not in ("1", "true", "TRUE", "yes", "on"):
         return
     if _COVERAGE_RETRAIN_RUNNING:
@@ -2583,6 +2593,12 @@ async def lifespan(app: FastAPI):
         # Weekly model retrain — keeps models fresh as market conditions change
         from core.signal_engine import train_and_validate as _tv
         def _weekly_retrain():
+            # This legacy implementation cannot enforce the release's window
+            # and confirmed claim. Never reinterpret window/off/unknown as anytime.
+            if (not _fallback_legacy_auto_retrain_enabled()
+                    or os.getenv("WEEKLY_RETRAIN_MODE", "").strip().lower() != "anytime"):
+                LOGGER.info("Weekly retrain held on fallback")
+                return
             _lock_acquired = False
             try:
                 if not _RETRAIN_JOB_LOCK.acquire(blocking=False):
